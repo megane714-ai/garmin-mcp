@@ -1,0 +1,76 @@
+/**
+ * Cloudflare Worker configuration for the Garmin MCP server.
+ * Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+ */
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "garmin-mcp",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-20",
+	"compatibility_flags": [
+		// Needed by the MCP SDK / agents packages.
+		"nodejs_compat",
+		// Required by @cloudflare/workers-oauth-provider when Client ID Metadata
+		// Documents (CIMD) are enabled: outbound fetches may only reach public hosts.
+		"global_fetch_strictly_public"
+	],
+
+	// Serve on https://garmin-mcp.<your-subdomain>.workers.dev
+	"workers_dev": true,
+	// Don't expose extra per-version preview hostnames.
+	"preview_urls": false,
+
+	// McpAgent runs every MCP session inside a Durable Object.
+	// agents' McpAgent.serve() looks for the binding named MCP_OBJECT by default.
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "MCP_OBJECT",
+				"class_name": "GarminMCP"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["GarminMCP"]
+		}
+	],
+
+	// OAuth state (clients, grants, hashed tokens) + the cached, encrypted Garmin access token.
+	// No "id" on purpose: on the first deploy Wrangler creates this KV namespace automatically,
+	// and later deploys keep using the namespace already bound to the deployed Worker.
+	// (Wrangler may write the new id back here after an interactive deploy; that's fine too.)
+	"kv_namespaces": [
+		{
+			"binding": "OAUTH_KV","id": "c1afafdcbbaf4643b021e187030f6394"
+		}
+	],
+
+	"vars": {
+		// Timezone that decides what "today" means when a tool call omits a date.
+		// "auto" uses the time zone in your Garmin profile (falls back to UTC); or name one, e.g. "Europe/Berlin".
+		"TIMEZONE": "auto",
+		// "on" adds the get_menstrual_cycle tool (cycle day numbers, flow, symptoms, moods). Off by default:
+		// it's sensitive data, so only turn it on if you track a cycle in Garmin Connect and want it in your chats.
+		"CYCLE_TRACKING": "off",
+		// Morning summary in Telegram (opt-in, set up with `npm run telegram`): the local hour, 0-20, from which
+		// it's sent once last night's sleep has synced (it waits up to 3 hours for the sync).
+		"DAILY_SUMMARY_HOUR": "8"
+	},
+
+	// Set with: npx wrangler secret put <NAME>
+	// Optional: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID turn on the morning summary (`npm run telegram` sets both).
+	"secrets": {
+		"required": ["GARMIN_PERSONAL_API_KEY", "MCP_ADMIN_PASSWORD"]
+	},
+
+	// Every 15 minutes: checks whether the morning summary is due. Does nothing without the Telegram secrets.
+	"triggers": {
+		"crons": ["*/15 * * * *"]
+	},
+
+	"observability": {
+		"enabled": true
+	}
+}
