@@ -390,3 +390,5 @@ export function registerActivitySetsTool(server: McpServer, ctx: { garmin(): Gar
       },
     },
     async ({ activityId }) => run("get_activity_sets", async () => fetchActivitySets(ctx.garmin(), String(activityId))),
+  );
+}
