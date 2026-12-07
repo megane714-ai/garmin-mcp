@@ -30,6 +30,7 @@ import { describeError } from "./parts";
 import { fetchHealthSnapshots, SNAPSHOT_DEFAULT_DAYS } from "./snapshots";
 import { collectTrends, DEFAULT_TREND_METRICS, TREND_MAX_DAYS, TREND_METRICS } from "./trends";
 import { fetchActivityWorkouts } from "./workouts";
+import { registerActivitySetsTool } from "./activity-sets";
 
 export const SERVER_INFO = { name: "garmin-connect", version: "1.9.0" } as const;
 
@@ -82,6 +83,7 @@ export interface ToolOptions {
 }
 
 export function registerTools(server: McpServer, ctx: ToolContext, options: ToolOptions = {}): void {
+  registerActivitySetsTool(server, ctx, run);
 	// ------------------------------------------------------------------ chart app (MCP Apps)
 	server.registerResource(
 		"garmin-charts",
