@@ -14,6 +14,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { authHandler, GARMIN_READ_SCOPE } from "./auth-handler";
 import { GarminMCP } from "./mcp";
 import { logDailySummary, runDailySummary, type SummaryEnv } from "./summary";
+import { handleTanitaConnect, type TanitaEnv } from "./tanita";
 
 // Durable Object class referenced by wrangler.jsonc (MCP_OBJECT binding).
 export { GarminMCP };
@@ -59,6 +60,8 @@ function providerFor(origin: string): OAuthProvider<Env> {
 
 export default {
 	async fetch(request, env, ctx) {
+    const tanita = await handleTanitaConnect(request, env as unknown as TanitaEnv, env.OAUTH_KV);
+    if (tanita) return tanita;
 		const { origin } = new URL(request.url);
 		let provider: OAuthProvider<Env>;
 		try {
