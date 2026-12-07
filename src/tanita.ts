@@ -355,7 +355,9 @@ export async function handleTanitaConnect(request: Request, env: TanitaEnv, kv: 
   const url = new URL(request.url);
   if (url.pathname !== "/tanita/connect") return null;
   if (!isConfigured(env) || !env.MCP_ADMIN_PASSWORD) {
-    return page("<h1>未設定</h1><p>TANITA_CLIENT_ID と TANITA_CLIENT_SECRET を、Cloudflareのシークレットに登録してください。</p>", 503);
+    const seen = Object.keys(env as unknown as Record<string, unknown>).filter((k) => /tanita|telegram|mcp_admin/i.test(k));
+    const flag = (value: unknown): string => (value ? "あり" : "なし");
+    return page(`<h1>未設定</h1><p>TANITA_CLIENT_ID: ${flag(env.TANITA_CLIENT_ID)}<br>TANITA_CLIENT_SECRET: ${flag(env.TANITA_CLIENT_SECRET)}<br>MCP_ADMIN_PASSWORD: ${flag(env.MCP_ADMIN_PASSWORD)}</p><p>サーバーに見えている関連名: ${escapeHtml(seen.join(", ") || "なし")}</p>`, 503);
   }
   if (request.method === "GET") return connectForm(env);
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
