@@ -38,6 +38,11 @@ import {
   EXPECTED_GROUPS,
   loadGroupTargets,
   saveGroupTargets,
+  loadGroupFrequency,
+  saveGroupFrequency,
+  frequencyOf,
+  DEFAULT_GROUP_FREQUENCY,
+  type GroupFrequency,
   type GroupTargets,
   composeReport,
   loadWorkout,
@@ -343,6 +348,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     targets: await loadGroupTargets(kv),
     planWeek: await loadPlanWeek(kv),
     planRoutine: await loadRoutine(kv),
+    frequency: await loadGroupFrequency(kv),
   });
 }
 
@@ -670,13 +676,17 @@ ${PASSWORD_FIELD}
 }
 
 async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
-  const targets = await loadGroupTargets(kv);
-  const rows = EXPECTED_GROUPS.map(
-    (g) => `<label>${escapeHtml(g)}（セット／週）<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? DEFAULT_GROUP_TARGET_SETS}"></label>`,
-  ).join("");
+  const [targets, frequency] = [await loadGroupTargets(kv), await loadGroupFrequency(kv)];
+  const rows = EXPECTED_GROUPS.map((g) => {
+    const times = frequencyOf(frequency, g);
+    const options = [1, 2, 3].map((n) => `<option value="${n}"${n === times ? " selected" : ""}>週${n}回</option>`).join("");
+    return `<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(g)}</b>
+<label>週のセット数<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? DEFAULT_GROUP_TARGET_SETS}"></label>
+<label>トレーニングする回数<select name="f_${escapeHtml(g)}" style="font-size:16px;padding:.6rem;width:100%">${options}</select></label></div>`;
+  }).join("");
   return page(
     "部位ごとの週間目標",
-    `${note(text)}<p>各部位を、1週間（月曜から）に何セットやるかの目標です。日報と週報で、進み具合を表示します。筋肥大の目安は、1部位あたり週10〜20セットです。</p>
+    `${note(text)}<p>各部位を、1週間（月曜から）に何セット、何回に分けてやるかの目標です。日報と週報で進み具合を表示し、来週の予定にも使います。筋肥大の目安は、1部位あたり週10〜20セットです。2回にすると、セット数を回数で割って、別の日に入れます（背中の初期値は週2回で、家とジムに分けます）。</p>
 <form method="post" action="/report/targets">${rows}
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
@@ -822,6 +832,12 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       if (Number.isInteger(n) && n >= 1 && n <= 40 && n !== DEFAULT_GROUP_TARGET_SETS) next[g] = n;
     }
     await saveGroupTargets(kv, next);
+    const nextFrequency: GroupFrequency = {};
+    for (const g of EXPECTED_GROUPS) {
+      const n = Number(form.get(`f_${g}`));
+      if (Number.isInteger(n) && n >= 1 && n <= 3 && n !== (DEFAULT_GROUP_FREQUENCY[g] ?? 1)) nextFrequency[g] = n;
+    }
+    await saveGroupFrequency(kv, nextFrequency);
     return targetsPage(kv, "保存しました。");
   }
 
