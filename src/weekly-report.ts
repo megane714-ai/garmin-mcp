@@ -1317,7 +1317,7 @@ async function callGemini(env: LlmEnv, system: string, user: string): Promise<st
         {
           systemInstruction: { parts: [{ text: system }] },
           contents: [{ role: "user", parts: [{ text: user }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 3000 },
+          generationConfig: { temperature: 0.4, maxOutputTokens: 8192 },
         },
       );
     } catch (error) {
@@ -1333,8 +1333,16 @@ async function callGemini(env: LlmEnv, system: string, user: string): Promise<st
       continue; // busy: try the next model
     }
     if (!response.ok) throw new Error(`Gemini HTTP ${response.status}`);
-    const json = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
-    const text = (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+    const json = (await response.json()) as { candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+    const candidate = json.candidates?.[0];
+    if (candidate?.finishReason === "MAX_TOKENS") {
+      lastError = `answer cut off (${model})`;
+      continue; // a cut-off report must not be sent: try the next model
+    }
+    // the model's own reasoning (thought parts) is not part of the report
+    let text = (candidate?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("").trim();
+    const firstHeading = text.indexOf("■");
+    if (firstHeading > 0) text = text.slice(firstHeading).trim(); // drop any lead-in before the first section
     if (!text) throw new Error("Gemini returned no text");
     return text;
   }
