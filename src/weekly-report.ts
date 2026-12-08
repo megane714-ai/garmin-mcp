@@ -34,6 +34,8 @@ export interface StoredWorkout {
   exercises: StoredExercise[];
   /** "manual" = typed in by the person (gym machines etc.); otherwise read from the watch. */
   source?: "garmin" | "manual";
+  /** true = the person corrected some reps or weights by hand; a re-read from Garmin must not overwrite it. */
+  edited?: boolean;
 }
 
 export interface ExerciseSetting {
@@ -350,6 +352,65 @@ export function mergeManualWorkout(existing: StoredWorkout | null, date: string,
 
 export const manualId = (date: string, group: string): string => `manual-${date}-${group}`;
 
+/** Replaces the sets of one exercise (matched by name) in the workouts of one day. Returns the changed workouts, or [] if none matched. */
+export function correctExercise(workouts: StoredWorkout[], exercise: string, sets: SetEntry[]): StoredWorkout[] {
+  const changed: StoredWorkout[] = [];
+  for (const w of workouts) {
+    if (!w.exercises.some((e) => e.exercise === exercise)) continue;
+    changed.push({
+      ...w,
+      edited: true,
+      exercises: w.exercises.map((e) => {
+        if (e.exercise !== exercise) return e;
+        const inherited = e.sets.find((s) => s.weightKg !== null)?.weightKg ?? (e.sets[0]?.weightKg ?? null);
+        return { ...e, sets: sets.map((s) => ({ ...s, weightKg: s.weightKg ?? inherited })) };
+      }),
+    });
+  }
+  return changed;
+}
+
+// ---------------------------------------------------------------- Weekly target sets per muscle group
+
+export type GroupTargets = Record<string, number>;
+export const DEFAULT_GROUP_TARGET_SETS = 12;
+const TARGETS_KEY = "group:targets";
+
+export async function loadGroupTargets(kv: KvLike): Promise<GroupTargets> {
+  try {
+    const parsed = JSON.parse((await kv.get(TARGETS_KEY)) ?? "{}") as GroupTargets;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveGroupTargets(kv: KvLike, targets: GroupTargets): Promise<void> {
+  await kv.put(TARGETS_KEY, JSON.stringify(targets));
+}
+
+export interface GroupProgress {
+  group: string;
+  targetSets: number;
+  setsSoFar: number;
+  remainingSets: number;
+  percent: number;
+}
+
+/** For each expected muscle group: this week's sets against the weekly target (default 12 sets). */
+export function groupProgress(weekWorkouts: StoredWorkout[], targets: GroupTargets = {}): GroupProgress[] {
+  return EXPECTED_GROUPS.map((group) => {
+    let sets = 0;
+    for (const raw of weekWorkouts) {
+      const { workout } = cleanWorkout(raw);
+      if (!(workout.name.includes(group) || (group === "脚" && workout.name.includes("足")))) continue;
+      for (const e of workout.exercises) sets += e.sets.length;
+    }
+    const target = Number.isInteger(targets[group]) && targets[group]! > 0 ? targets[group]! : DEFAULT_GROUP_TARGET_SETS;
+    return { group, targetSets: target, setsSoFar: sets, remainingSets: Math.max(0, target - sets), percent: Math.round((sets / target) * 100) };
+  });
+}
+
 // ---------------------------------------------------------------- Volume by muscle group
 
 export interface GroupVolume {
@@ -562,6 +623,7 @@ export interface ReportInput {
   manualLogs?: string[];
   goal?: string;
   goals?: Goals;
+  targets?: GroupTargets;
 }
 
 export interface ReportFacts {
@@ -575,6 +637,7 @@ export interface ReportFacts {
   groups: GroupVolume[];
   /** Sessions typed in by hand (gym machines). They are already counted in sessions, groups and advice. */
   manualSessions: number;
+  weekGroups: GroupProgress[];
   missingGroups: string[];
   advice: ExerciseAdvice[];
   records: RecordEntry[];
@@ -629,6 +692,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     totalVolumeKg: round(groups.reduce((n, g) => n + g.volumeKg, 0)),
     groups,
     manualSessions,
+    weekGroups: groupProgress(input.workouts, input.targets),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
     records: detectRecords(input.workouts, input.history),
@@ -659,6 +723,7 @@ export interface DailyInput {
   body?: Record<string, unknown> | null;
   manualLogs?: string[];
   goals?: Goals;
+  targets?: GroupTargets;
 }
 
 export interface DailyFacts {
@@ -676,6 +741,8 @@ export interface DailyFacts {
   records: RecordEntry[];
   week: { start: string; sessionsSoFar: number; setsSoFar: number; volumeKgSoFar: number; previousWeekVolumeKg: number; previousWeekSessions: number };
   goals: GoalStatus[];
+  /** Each muscle group's sets this week (Monday to the reported day) against its weekly target. */
+  weekGroups: GroupProgress[];
   recovery: Record<string, unknown> | null;
   body: Record<string, unknown> | null;
   manualLogsToday: string[];
@@ -717,6 +784,7 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
       previousWeekSessions: input.previousWeek.length,
     },
     goals: goals.filter((g) => g.level !== "long" || g.milestones.length > 0),
+    weekGroups: groupProgress(input.weekSoFar, input.targets),
     recovery: input.recovery ?? null,
     body: input.body ?? null,
     manualLogsToday: input.manualLogs ?? [],
@@ -744,7 +812,7 @@ export const SYSTEM_PROMPT = [
   "・action が hold_restpause の種目は、重量アップを勧めない。",
   "・睡眠の平均が6時間未満、またはHRVが明らかに下がっている週は、重量アップより回復を優先するよう添える。",
   "・missingGroups や dataNotes は、評価の限界として伝える。",
-  "・週のセット数の目安は、各部位で10〜20セット程度。多すぎる部位と少なすぎる部位を、事実に基づいて指摘する。",
+  "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
@@ -763,13 +831,14 @@ export const SYSTEM_PROMPT_DAILY = [
   "渡されたJSONの事実だけを使い、日本語でTelegram用の日報（簡易版）を書きます。",
   "守ること：",
   ...COMMON_RULES,
-  "・全体で600文字以内。長い分析はしない。前向きで、事実に基づく一言を添える。",
+  "・全体で800文字以内。長い分析はしない。前向きで、事実に基づく一言を添える。",
+  "・weekGroups は、各部位の今週のセット数と週間目標（targetSets）の進み具合。達成した部位、残りが大きい部位を、1〜2行で述べる。残りの日数で足りそうにない部位があれば、事実として伝える。",
   "・trainedToday が true：種目ごとに、今回の記録と前回（last）の違いを、1行で。records があれば、最初に褒める。",
   "・trainedToday が false：休養日として、回復の状況（睡眠・HRVなど、あるものだけ）と、今週の進み具合を述べる。",
   "・week の sessionsSoFar と、短期の目標（goals）があれば、今週の進み具合を1行で。",
   "・睡眠が短い、HRVが低いなど、回復が不十分な事実があれば、無理をしないよう一言添える。",
   "・goals の milestones に final_week、review_due、ended_recently があれば、節目が近いことを一言で伝える。詳しい評価は週報に任せる。",
-  "構成：■今日の筋トレ（または■今日は休養日） ■からだの状態 ■今週の進み ■ひとこと",
+  "構成：■今日の筋トレ（または■今日は休養日） ■からだの状態 ■今週の進み（部位ごとの週間目標を含む） ■ひとこと",
 ].join("\n");
 
 export const SYSTEM_PROMPT_GOALS = [
@@ -851,6 +920,7 @@ export function renderPlainDaily(facts: DailyFacts): string {
   }
   lines.push("");
   lines.push(`■今週の進み：${facts.week.sessionsSoFar}回 / ${facts.week.setsSoFar}セット / ボリューム ${facts.week.volumeKgSoFar}kg（先週は${facts.week.previousWeekSessions}回 / ${facts.week.previousWeekVolumeKg}kg）`);
+  for (const g of facts.weekGroups) lines.push(`・${g.group}：${g.setsSoFar}/${g.targetSets}セット（${g.percent}%）`);
   for (const g of facts.goals) lines.push(`・${g.label}「${g.title}」：${GOAL_STATE_LABEL[g.state]}（残り${Math.max(0, g.daysLeft)}日）`);
   if (facts.dataNotes.length) for (const n of facts.dataNotes) lines.push(`・${n}`);
   return lines.join("\n");
@@ -865,7 +935,7 @@ export interface LlmEnv {
   ANTHROPIC_MODEL?: string;
 }
 
-const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash"];
+const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
 const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5";
 const LLM_TIMEOUT_MS = 90_000;
 
