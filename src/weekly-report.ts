@@ -411,6 +411,117 @@ export function groupProgress(weekWorkouts: StoredWorkout[], targets: GroupTarge
   });
 }
 
+// ---------------------------------------------------------------- Next week's plan (days the person says they can train)
+
+export interface PlanDays {
+  /** Monday (YYYY-MM-DD) of the week the declaration is for. */
+  weekStart: string;
+  /** Weekdays (0 = Sunday ... 6 = Saturday) the person may go to the gym. */
+  gymDays: number[];
+  /** Weekdays for training with the watch (dumbbells, bodyweight) outside the gym. */
+  homeDays: number[];
+}
+
+export interface PlannedDay {
+  date: string;
+  weekday: string;
+  kind: "gym" | "home";
+  groups: { group: string; targetSets: number }[];
+  totalSets: number;
+}
+
+export interface NextWeekPlan {
+  weekStart: string;
+  weekEnd: string;
+  /** declared = days given for exactly this week; carried_over = last week's days reused; none = no days known. */
+  source: "declared" | "carried_over" | "none";
+  days: PlannedDay[];
+  /** Muscle groups that have no day in the plan. */
+  unassigned: string[];
+  notes: string[];
+}
+
+const PLAN_KEY = "plan:days";
+const WEEKDAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
+
+export async function loadPlanDays(kv: KvLike): Promise<PlanDays | null> {
+  try {
+    const parsed = JSON.parse((await kv.get(PLAN_KEY)) ?? "null") as PlanDays | null;
+    return parsed && typeof parsed.weekStart === "string" && Array.isArray(parsed.gymDays) && Array.isArray(parsed.homeDays) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePlanDays(kv: KvLike, plan: PlanDays): Promise<void> {
+  await kv.put(PLAN_KEY, JSON.stringify(plan));
+}
+
+export function shiftDate(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** The first Monday after the given date (a report written on a Monday plans the Monday a week later). */
+export function nextMondayAfter(date: string): string {
+  const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+  return shiftDate(date, ((8 - weekday) % 7) || 7);
+}
+
+const dayOffset = (weekday: number): number => (weekday + 6) % 7; // Monday = 0
+
+/**
+ * The skeleton of next week, built in code: legs and back go to the gym days, the other four groups are spread over the other
+ * days, each group once, with the weekly target sets. The AI only words it; it does not choose days or numbers.
+ */
+export function buildNextWeekPlan(today: string, saved: PlanDays | null, targets: GroupTargets = {}): NextWeekPlan {
+  if (Number.isNaN(new Date(`${today}T00:00:00Z`).getTime())) {
+    return { weekStart: "", weekEnd: "", source: "none", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
+  }
+  const weekStart = nextMondayAfter(today);
+  const plan: NextWeekPlan = { weekStart, weekEnd: shiftDate(weekStart, 6), source: "none", days: [], unassigned: [], notes: [] };
+  if (!saved) {
+    plan.unassigned = [...EXPECTED_GROUPS];
+    plan.notes.push("来週のトレーニング候補日が申告されていないため、日ごとの予定は立てていません。");
+    return plan;
+  }
+  plan.source = saved.weekStart === weekStart ? "declared" : "carried_over";
+  const valid = (list: number[]): number[] => [...new Set(list.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => dayOffset(a) - dayOffset(b));
+  const gymDays = valid(saved.gymDays);
+  const homeDays = valid(saved.homeDays).filter((d) => !gymDays.includes(d));
+  const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : DEFAULT_GROUP_TARGET_SETS);
+  const byDay = new Map<number, { kind: "gym" | "home"; groups: string[] }>();
+  for (const d of gymDays) byDay.set(d, { kind: "gym", groups: [] });
+  for (const d of homeDays) byDay.set(d, { kind: "home", groups: [] });
+
+  if (gymDays.length >= 2) {
+    byDay.get(gymDays[0]!)!.groups.push("脚");
+    byDay.get(gymDays[1]!)!.groups.push("背中");
+  } else if (gymDays.length === 1) {
+    byDay.get(gymDays[0]!)!.groups.push("脚", "背中");
+    plan.notes.push("ジムの候補日が1日だけのため、脚と背中が同じ日です。量が多いので、片方は種目を絞るとよいです。");
+  } else {
+    plan.unassigned.push("脚", "背中");
+    plan.notes.push("ジムの候補日がないため、脚と背中は予定に入れていません。");
+  }
+  const upper = ["胸", "三頭筋", "肩", "二頭筋"];
+  if (homeDays.length) upper.forEach((g, i) => byDay.get(homeDays[i % homeDays.length]!)!.groups.push(g));
+  else {
+    plan.unassigned.push(...upper);
+    plan.notes.push("ジム以外で筋トレできる日がないため、胸・三頭筋・肩・二頭筋は予定に入れていません。");
+  }
+
+  for (const [weekday, entry] of [...byDay.entries()].sort((a, b) => dayOffset(a[0]) - dayOffset(b[0]))) {
+    if (!entry.groups.length) continue;
+    const groups = entry.groups.map((group) => ({ group, targetSets: targetOf(group) }));
+    const totalSets = groups.reduce((n, g) => n + g.targetSets, 0);
+    plan.days.push({ date: shiftDate(weekStart, dayOffset(weekday)), weekday: WEEKDAY_LABELS[weekday]!, kind: entry.kind, groups, totalSets });
+    if (totalSets > 30) plan.notes.push(`${WEEKDAY_LABELS[weekday]}曜は合計${totalSets}セットで多めです。トレーニング日を増やすか、目標セット数を見直せます。`);
+  }
+  return plan;
+}
+
 // ---------------------------------------------------------------- Volume by muscle group
 
 export interface GroupVolume {
@@ -624,6 +735,8 @@ export interface ReportInput {
   goal?: string;
   goals?: Goals;
   targets?: GroupTargets;
+  /** The days the person said they can train next week (see /report/plan). */
+  planDays?: PlanDays | null;
 }
 
 export interface ReportFacts {
@@ -638,6 +751,8 @@ export interface ReportFacts {
   /** Sessions typed in by hand (gym machines). They are already counted in sessions, groups and advice. */
   manualSessions: number;
   weekGroups: GroupProgress[];
+  /** Next week's days and muscle groups, built in code from the days the person declared. */
+  nextWeek: NextWeekPlan;
   missingGroups: string[];
   advice: ExerciseAdvice[];
   records: RecordEntry[];
@@ -693,6 +808,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     groups,
     manualSessions,
     weekGroups: groupProgress(input.workouts, input.targets),
+    nextWeek: buildNextWeekPlan(input.periodEnd, input.planDays ?? null, input.targets),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
     records: detectRecords(input.workouts, input.history),
@@ -814,6 +930,8 @@ export const SYSTEM_PROMPT = [
   "・missingGroups や dataNotes は、評価の限界として伝える。",
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
+  "・nextWeek は、来週の予定の骨組み（コードで作成済み）。日付・曜日・部位・目標セット数は、そのまま使い、変更や追加をしない。各部位の種目と重量・回数は、advice の内容を使い、新しい重量を作らない。",
+  "・nextWeek.source が declared 以外なら、「来週の候補日は /report/plan で申告できます」と添える（carried_over なら、前回の申告を引き継いでいると述べる）。unassigned の部位があれば、その理由（notes）を一言で述べる。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
   "　- milestones に final_week、review_due、ended_recently のいずれかがある目標は、節目の評価。progress の数字で達成度を述べ、次の同じ期間の目標案を1つ提案する。",
@@ -823,7 +941,7 @@ export const SYSTEM_PROMPT = [
   "　- 目標が未設定なら、設定を促す一文だけを添える。",
   "・体重・体脂肪の評価では、筋肉量は取得できないため、増減だけを事実として述べる。leanMassKgCalculated は計算値で、筋肉・骨・水分を含む。",
   "形式：全体で2500文字以内。スマホで読みやすいように短く。",
-  "構成：■今週のまとめ ■重量・回数の調整（種目ごと） ■部位別のバランス ■回復とからだ ■目標の進み具合 ■来週の提案 ■データの注意点",
+  "構成：■今週のまとめ ■重量・回数の調整（種目ごと） ■部位別のバランス ■回復とからだ ■目標の進み具合 ■来週の予定 ■データの注意点",
 ].join("\n");
 
 export const SYSTEM_PROMPT_DAILY = [
@@ -896,6 +1014,14 @@ export function renderPlainReport(facts: ReportFacts): string {
   lines.push("■部位別（記録されたセット数）");
   for (const g of facts.groups) lines.push(`・${g.group}：${g.sets}セット（${g.sessions}回）`);
   if (facts.missingGroups.length) lines.push(`・記録なし：${facts.missingGroups.join("、")}`);
+  lines.push("");
+  lines.push("■来週の予定");
+  for (const d of facts.nextWeek.days) {
+    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}）${d.kind === "gym" ? "ジム" : "時計で"}：${d.groups.map((g) => `${g.group} ${g.targetSets}セット`).join(" / ")}`);
+  }
+  for (const n of facts.nextWeek.notes) lines.push(`・${n}`);
+  if (facts.nextWeek.source === "carried_over") lines.push("・前回申告した曜日を引き継いでいます（変更は /report/plan）。");
+  if (facts.nextWeek.source !== "declared") lines.push("・来週の候補日は /report/plan で申告できます。");
   if (facts.goals.length) {
     lines.push("");
     lines.push("■目標の進み具合");
