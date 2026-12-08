@@ -411,21 +411,41 @@ export function groupProgress(weekWorkouts: StoredWorkout[], targets: GroupTarge
   });
 }
 
-// ---------------------------------------------------------------- Next week's plan (days the person says they can train)
+// ---------------------------------------------------------------- Next week's plan (busy time slots + gym candidate days)
 
-export interface PlanDays {
-  /** Monday (YYYY-MM-DD) of the week the declaration is for. */
+export type Slot = "am" | "pm" | "eve";
+export const SLOTS: Slot[] = ["am", "pm", "eve"];
+export const SLOT_LABEL: Record<Slot, string> = { am: "午前", pm: "午後", eve: "夕方以降" };
+
+/** Slots with something else planned (work, a drinking party ...), by weekday (0 = Sunday ... 6 = Saturday). */
+export type BusyMap = Record<string, Slot[]>;
+
+/** The usual week: weekdays are busy during the day (午前・午後), the weekend is free. */
+export const DEFAULT_ROUTINE: BusyMap = {
+  "0": [],
+  "1": ["am", "pm"],
+  "2": ["am", "pm"],
+  "3": ["am", "pm"],
+  "4": ["am", "pm"],
+  "5": ["am", "pm"],
+  "6": [],
+};
+
+export interface PlanWeek {
+  /** Monday (YYYY-MM-DD) of the week this was declared for. */
   weekStart: string;
-  /** Weekdays (0 = Sunday ... 6 = Saturday) the person may go to the gym. */
+  busy: BusyMap;
+  /** Weekdays the person may go to the gym. */
   gymDays: number[];
-  /** Weekdays for training with the watch (dumbbells, bodyweight) outside the gym. */
-  homeDays: number[];
 }
 
 export interface PlannedDay {
   date: string;
   weekday: string;
   kind: "gym" | "home";
+  /** The free time slots of that day, and the one suggested (the evening if free, else afternoon, else morning). */
+  freeSlots: string[];
+  suggestedSlot: string;
   groups: { group: string; targetSets: number }[];
   totalSets: number;
 }
@@ -433,28 +453,52 @@ export interface PlannedDay {
 export interface NextWeekPlan {
   weekStart: string;
   weekEnd: string;
-  /** declared = days given for exactly this week; carried_over = last week's days reused; none = no days known. */
-  source: "declared" | "carried_over" | "none";
+  /** declared = busy slots given for exactly this week; routine = the usual week was used (gym days carried over from before). */
+  source: "declared" | "routine";
   days: PlannedDay[];
   /** Muscle groups that have no day in the plan. */
   unassigned: string[];
   notes: string[];
 }
 
-const PLAN_KEY = "plan:days";
+const PLAN_WEEK_KEY = "plan:week";
+const PLAN_ROUTINE_KEY = "plan:routine";
 const WEEKDAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 
-export async function loadPlanDays(kv: KvLike): Promise<PlanDays | null> {
+export function cleanBusy(value: unknown): BusyMap {
+  const out: BusyMap = {};
+  for (let d = 0; d <= 6; d += 1) {
+    const raw = value && typeof value === "object" ? (value as Record<string, unknown>)[String(d)] : undefined;
+    out[String(d)] = Array.isArray(raw) ? SLOTS.filter((s) => raw.includes(s)) : [];
+  }
+  return out;
+}
+
+export async function loadRoutine(kv: KvLike): Promise<BusyMap> {
   try {
-    const parsed = JSON.parse((await kv.get(PLAN_KEY)) ?? "null") as PlanDays | null;
-    return parsed && typeof parsed.weekStart === "string" && Array.isArray(parsed.gymDays) && Array.isArray(parsed.homeDays) ? parsed : null;
+    const raw = await kv.get(PLAN_ROUTINE_KEY);
+    return raw ? cleanBusy(JSON.parse(raw)) : { ...DEFAULT_ROUTINE };
+  } catch {
+    return { ...DEFAULT_ROUTINE };
+  }
+}
+
+export async function saveRoutine(kv: KvLike, busy: BusyMap): Promise<void> {
+  await kv.put(PLAN_ROUTINE_KEY, JSON.stringify(cleanBusy(busy)));
+}
+
+export async function loadPlanWeek(kv: KvLike): Promise<PlanWeek | null> {
+  try {
+    const parsed = JSON.parse((await kv.get(PLAN_WEEK_KEY)) ?? "null") as PlanWeek | null;
+    if (!parsed || typeof parsed.weekStart !== "string" || !Array.isArray(parsed.gymDays)) return null;
+    return { weekStart: parsed.weekStart, busy: cleanBusy(parsed.busy), gymDays: parsed.gymDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) };
   } catch {
     return null;
   }
 }
 
-export async function savePlanDays(kv: KvLike, plan: PlanDays): Promise<void> {
-  await kv.put(PLAN_KEY, JSON.stringify(plan));
+export async function savePlanWeek(kv: KvLike, plan: PlanWeek): Promise<void> {
+  await kv.put(PLAN_WEEK_KEY, JSON.stringify({ ...plan, busy: cleanBusy(plan.busy) }));
 }
 
 export function shiftDate(date: string, days: number): string {
@@ -470,55 +514,91 @@ export function nextMondayAfter(date: string): string {
 }
 
 const dayOffset = (weekday: number): number => (weekday + 6) % 7; // Monday = 0
+const WANTED_TRAINING_DAYS = 4;
+const PUSH = ["胸", "三頭筋", "肩"];
+const PULL = ["背中", "二頭筋"];
 
 /**
- * The skeleton of next week, built in code: legs and back go to the gym days, the other four groups are spread over the other
- * days, each group once, with the weekly target sets. The AI only words it; it does not choose days or numbers.
+ * The skeleton of next week, built in code. Training days: the gym candidate days that have a free slot, plus other free days
+ * spread out to about four days in all. Legs go to a gym day (machines); the other groups alternate push (胸・三頭筋・肩) and
+ * pull (背中・二頭筋) over the days, each group once, with the weekly target sets. The AI only words it.
  */
-export function buildNextWeekPlan(today: string, saved: PlanDays | null, targets: GroupTargets = {}): NextWeekPlan {
+export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine: BusyMap = DEFAULT_ROUTINE, targets: GroupTargets = {}): NextWeekPlan {
   if (Number.isNaN(new Date(`${today}T00:00:00Z`).getTime())) {
-    return { weekStart: "", weekEnd: "", source: "none", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
+    return { weekStart: "", weekEnd: "", source: "routine", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
   }
   const weekStart = nextMondayAfter(today);
-  const plan: NextWeekPlan = { weekStart, weekEnd: shiftDate(weekStart, 6), source: "none", days: [], unassigned: [], notes: [] };
-  if (!saved) {
+  const declared = saved !== null && saved.weekStart === weekStart;
+  const busy = declared ? cleanBusy(saved!.busy) : cleanBusy(routine);
+  const plan: NextWeekPlan = { weekStart, weekEnd: shiftDate(weekStart, 6), source: declared ? "declared" : "routine", days: [], unassigned: [], notes: [] };
+  const free = (weekday: number): Slot[] => SLOTS.filter((s) => !busy[String(weekday)]!.includes(s));
+  const weekdays = [1, 2, 3, 4, 5, 6, 0];
+  const usable = weekdays.filter((d) => free(d).length > 0);
+  const gymAsked = [...new Set(saved?.gymDays ?? [])].sort((a, b) => dayOffset(a) - dayOffset(b));
+  const gymDays = gymAsked.filter((d) => usable.includes(d));
+  for (const d of gymAsked) if (!usable.includes(d)) plan.notes.push(`${WEEKDAY_LABELS[d]}曜は、ジムの候補日でしたが、空いている時間がないため外しました。`);
+
+  // pick the training days: gym days first, then free days as far from the chosen ones as possible
+  const chosen = [...gymDays];
+  while (chosen.length < Math.min(WANTED_TRAINING_DAYS, usable.length)) {
+    let best = -1;
+    let bestGap = -1;
+    for (const d of usable) {
+      if (chosen.includes(d)) continue;
+      const gap = chosen.length ? Math.min(...chosen.map((c) => Math.abs(dayOffset(c) - dayOffset(d)))) : 7;
+      if (gap > bestGap) {
+        best = d;
+        bestGap = gap;
+      }
+    }
+    if (best < 0) break;
+    chosen.push(best);
+  }
+  chosen.sort((a, b) => dayOffset(a) - dayOffset(b));
+  if (!chosen.length) {
     plan.unassigned = [...EXPECTED_GROUPS];
-    plan.notes.push("来週のトレーニング候補日が申告されていないため、日ごとの予定は立てていません。");
+    plan.notes.push("来週は、予定の空いている時間がないため、日ごとの予定は立てていません。");
     return plan;
   }
-  plan.source = saved.weekStart === weekStart ? "declared" : "carried_over";
-  const valid = (list: number[]): number[] => [...new Set(list.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => dayOffset(a) - dayOffset(b));
-  const gymDays = valid(saved.gymDays);
-  const homeDays = valid(saved.homeDays).filter((d) => !gymDays.includes(d));
+  if (!gymDays.length) {
+    plan.unassigned.push("脚");
+    plan.notes.push("ジムの候補日がないため、脚（マシンが必要）は予定に入れていません。ジムの候補日は /report/plan で申告できます。");
+  }
+
+  const groupsByDay = new Map<number, string[]>(chosen.map((d) => [d, []]));
+  const pushDays: number[] = [];
+  const pullDays: number[] = [];
+  chosen.forEach((d, i) => (i % 2 === 0 ? pushDays : pullDays).push(d));
+  if (!pullDays.length) pullDays.push(...pushDays); // one training day: everything on it
+  PUSH.forEach((g, i) => groupsByDay.get(pushDays[i % pushDays.length]!)!.push(g));
+  PULL.forEach((g, i) => groupsByDay.get(pullDays[i % pullDays.length]!)!.push(g));
+  if (gymDays.length) {
+    // legs on the gym day with the fewest groups (the first one if tied)
+    const legDay = [...gymDays].sort((a, b) => groupsByDay.get(a)!.length - groupsByDay.get(b)!.length || dayOffset(a) - dayOffset(b))[0]!;
+    groupsByDay.get(legDay)!.unshift("脚");
+  }
+  if (chosen.length === 1) plan.notes.push("トレーニングできる日が1日だけのため、すべてを同じ日に入れています。量が多すぎる場合は、目標セット数を見直せます。");
+
   const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : DEFAULT_GROUP_TARGET_SETS);
-  const byDay = new Map<number, { kind: "gym" | "home"; groups: string[] }>();
-  for (const d of gymDays) byDay.set(d, { kind: "gym", groups: [] });
-  for (const d of homeDays) byDay.set(d, { kind: "home", groups: [] });
-
-  if (gymDays.length >= 2) {
-    byDay.get(gymDays[0]!)!.groups.push("脚");
-    byDay.get(gymDays[1]!)!.groups.push("背中");
-  } else if (gymDays.length === 1) {
-    byDay.get(gymDays[0]!)!.groups.push("脚", "背中");
-    plan.notes.push("ジムの候補日が1日だけのため、脚と背中が同じ日です。量が多いので、片方は種目を絞るとよいです。");
-  } else {
-    plan.unassigned.push("脚", "背中");
-    plan.notes.push("ジムの候補日がないため、脚と背中は予定に入れていません。");
-  }
-  const upper = ["胸", "三頭筋", "肩", "二頭筋"];
-  if (homeDays.length) upper.forEach((g, i) => byDay.get(homeDays[i % homeDays.length]!)!.groups.push(g));
-  else {
-    plan.unassigned.push(...upper);
-    plan.notes.push("ジム以外で筋トレできる日がないため、胸・三頭筋・肩・二頭筋は予定に入れていません。");
-  }
-
-  for (const [weekday, entry] of [...byDay.entries()].sort((a, b) => dayOffset(a[0]) - dayOffset(b[0]))) {
-    if (!entry.groups.length) continue;
-    const groups = entry.groups.map((group) => ({ group, targetSets: targetOf(group) }));
+  for (const d of chosen) {
+    const groups = groupsByDay.get(d)!.map((group) => ({ group, targetSets: targetOf(group) }));
+    if (!groups.length) continue;
+    const slots = free(d);
+    const suggested = slots.includes("eve") ? "eve" : slots.includes("pm") ? "pm" : "am";
     const totalSets = groups.reduce((n, g) => n + g.targetSets, 0);
-    plan.days.push({ date: shiftDate(weekStart, dayOffset(weekday)), weekday: WEEKDAY_LABELS[weekday]!, kind: entry.kind, groups, totalSets });
-    if (totalSets > 30) plan.notes.push(`${WEEKDAY_LABELS[weekday]}曜は合計${totalSets}セットで多めです。トレーニング日を増やすか、目標セット数を見直せます。`);
+    plan.days.push({
+      date: shiftDate(weekStart, dayOffset(d)),
+      weekday: WEEKDAY_LABELS[d]!,
+      kind: gymDays.includes(d) ? "gym" : "home",
+      freeSlots: slots.map((s) => SLOT_LABEL[s]),
+      suggestedSlot: SLOT_LABEL[suggested],
+      groups,
+      totalSets,
+    });
+    if (totalSets > 30 && chosen.length > 1) plan.notes.push(`${WEEKDAY_LABELS[d]}曜は合計${totalSets}セットで多めです。トレーニング日を増やすか、目標セット数を見直せます。`);
   }
+  const placed = new Set(plan.days.flatMap((d) => d.groups.map((g) => g.group)));
+  for (const g of EXPECTED_GROUPS) if (!placed.has(g) && !plan.unassigned.includes(g)) plan.unassigned.push(g);
   return plan;
 }
 
@@ -735,8 +815,9 @@ export interface ReportInput {
   goal?: string;
   goals?: Goals;
   targets?: GroupTargets;
-  /** The days the person said they can train next week (see /report/plan). */
-  planDays?: PlanDays | null;
+  /** What the person declared for next week (see /report/plan), and the usual week. */
+  planWeek?: PlanWeek | null;
+  planRoutine?: BusyMap;
 }
 
 export interface ReportFacts {
@@ -808,7 +889,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     groups,
     manualSessions,
     weekGroups: groupProgress(input.workouts, input.targets),
-    nextWeek: buildNextWeekPlan(input.periodEnd, input.planDays ?? null, input.targets),
+    nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
     records: detectRecords(input.workouts, input.history),
@@ -931,7 +1012,8 @@ export const SYSTEM_PROMPT = [
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
   "・nextWeek は、来週の予定の骨組み（コードで作成済み）。日付・曜日・部位・目標セット数は、そのまま使い、変更や追加をしない。各部位の種目と重量・回数は、advice の内容を使い、新しい重量を作らない。",
-  "・nextWeek.source が declared 以外なら、「来週の候補日は /report/plan で申告できます」と添える（carried_over なら、前回の申告を引き継いでいると述べる）。unassigned の部位があれば、その理由（notes）を一言で述べる。",
+  "・nextWeek の各日には、空いている時間（freeSlots）と、おすすめの時間帯（suggestedSlot）がある。それを添えて述べる。",
+  "・nextWeek.source が routine のときは、「来週の予定は、いつもの予定で組みました。変更は /report/plan」と添える。unassigned の部位があれば、その理由（notes）を一言で述べる。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
   "　- milestones に final_week、review_due、ended_recently のいずれかがある目標は、節目の評価。progress の数字で達成度を述べ、次の同じ期間の目標案を1つ提案する。",
@@ -1017,11 +1099,10 @@ export function renderPlainReport(facts: ReportFacts): string {
   lines.push("");
   lines.push("■来週の予定");
   for (const d of facts.nextWeek.days) {
-    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}）${d.kind === "gym" ? "ジム" : "時計で"}：${d.groups.map((g) => `${g.group} ${g.targetSets}セット`).join(" / ")}`);
+    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}・${d.suggestedSlot}）${d.kind === "gym" ? "ジム" : "時計で"}：${d.groups.map((g) => `${g.group} ${g.targetSets}セット`).join(" / ")}`);
   }
   for (const n of facts.nextWeek.notes) lines.push(`・${n}`);
-  if (facts.nextWeek.source === "carried_over") lines.push("・前回申告した曜日を引き継いでいます（変更は /report/plan）。");
-  if (facts.nextWeek.source !== "declared") lines.push("・来週の候補日は /report/plan で申告できます。");
+  if (facts.nextWeek.source === "routine") lines.push("・来週の予定は、いつもの予定で組みました。変更は /report/plan で申告できます。");
   if (facts.goals.length) {
     lines.push("");
     lines.push("■目標の進み具合");
