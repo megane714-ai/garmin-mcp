@@ -389,6 +389,30 @@ export async function saveGroupTargets(kv: KvLike, targets: GroupTargets): Promi
   await kv.put(TARGETS_KEY, JSON.stringify(targets));
 }
 
+/** How many days a week each muscle group is trained. */
+export type GroupFrequency = Record<string, number>;
+/** Back is trained twice a week by default (at home and at the gym). */
+export const DEFAULT_GROUP_FREQUENCY: GroupFrequency = { 背中: 2 };
+const FREQUENCY_KEY = "group:freq";
+
+export const frequencyOf = (frequency: GroupFrequency | undefined, group: string): number => {
+  const n = frequency?.[group] ?? DEFAULT_GROUP_FREQUENCY[group] ?? 1;
+  return Number.isInteger(n) && n >= 1 && n <= 3 ? n : 1;
+};
+
+export async function loadGroupFrequency(kv: KvLike): Promise<GroupFrequency> {
+  try {
+    const parsed = JSON.parse((await kv.get(FREQUENCY_KEY)) ?? "{}") as GroupFrequency;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveGroupFrequency(kv: KvLike, frequency: GroupFrequency): Promise<void> {
+  await kv.put(FREQUENCY_KEY, JSON.stringify(frequency));
+}
+
 export interface GroupProgress {
   group: string;
   targetSets: number;
@@ -515,6 +539,7 @@ export function nextMondayAfter(date: string): string {
 
 const dayOffset = (weekday: number): number => (weekday + 6) % 7; // Monday = 0
 const WANTED_TRAINING_DAYS = 4;
+const MAX_GROUP_FREQUENCY = 3;
 const PUSH = ["胸", "三頭筋", "肩"];
 const PULL = ["背中", "二頭筋"];
 
@@ -523,7 +548,7 @@ const PULL = ["背中", "二頭筋"];
  * spread out to about four days in all. Legs go to a gym day (machines); the other groups alternate push (胸・三頭筋・肩) and
  * pull (背中・二頭筋) over the days, each group once, with the weekly target sets. The AI only words it.
  */
-export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine: BusyMap = DEFAULT_ROUTINE, targets: GroupTargets = {}): NextWeekPlan {
+export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine: BusyMap = DEFAULT_ROUTINE, targets: GroupTargets = {}, frequency: GroupFrequency = {}): NextWeekPlan {
   if (Number.isNaN(new Date(`${today}T00:00:00Z`).getTime())) {
     return { weekStart: "", weekEnd: "", source: "routine", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
   }
@@ -539,8 +564,9 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
   for (const d of gymAsked) if (!usable.includes(d)) plan.notes.push(`${WEEKDAY_LABELS[d]}曜は、ジムの候補日でしたが、空いている時間がないため外しました。`);
 
   // pick the training days: gym days first, then free days as far from the chosen ones as possible
+  const wantedDays = Math.max(WANTED_TRAINING_DAYS, ...EXPECTED_GROUPS.map((g) => frequencyOf(frequency, g)));
   const chosen = [...gymDays];
-  while (chosen.length < Math.min(WANTED_TRAINING_DAYS, usable.length)) {
+  while (chosen.length < Math.min(wantedDays, usable.length)) {
     let best = -1;
     let bestGap = -1;
     for (const d of usable) {
@@ -565,23 +591,59 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
     plan.notes.push("ジムの候補日がないため、脚（マシンが必要）は予定に入れていません。ジムの候補日は /report/plan で申告できます。");
   }
 
-  const groupsByDay = new Map<number, string[]>(chosen.map((d) => [d, []]));
+  const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : DEFAULT_GROUP_TARGET_SETS);
+  const groupsByDay = new Map<number, { group: string; targetSets: number }[]>(chosen.map((d) => [d, []]));
+  const load = (d: number): number => groupsByDay.get(d)!.reduce((n, g) => n + g.targetSets, 0);
   const pushDays: number[] = [];
-  const pullDays: number[] = [];
-  chosen.forEach((d, i) => (i % 2 === 0 ? pushDays : pullDays).push(d));
-  if (!pullDays.length) pullDays.push(...pushDays); // one training day: everything on it
-  PUSH.forEach((g, i) => groupsByDay.get(pushDays[i % pushDays.length]!)!.push(g));
-  PULL.forEach((g, i) => groupsByDay.get(pullDays[i % pullDays.length]!)!.push(g));
-  if (gymDays.length) {
-    // legs on the gym day with the fewest groups (the first one if tied)
-    const legDay = [...gymDays].sort((a, b) => groupsByDay.get(a)!.length - groupsByDay.get(b)!.length || dayOffset(a) - dayOffset(b))[0]!;
-    groupsByDay.get(legDay)!.unshift("脚");
+  chosen.forEach((d, i) => (i % 2 === 0 ? pushDays : []).push(d));
+  const placedDays = new Map<string, number[]>();
+
+  /** One session of a group on the best day: not a day that already has it, spaced from its other sessions, on a matching push/pull day, and not on an overloaded one. */
+  const place = (group: string, sets: number, onlyGym: boolean, preferOtherKindThan?: "gym" | "home"): boolean => {
+    const mine = placedDays.get(group) ?? [];
+    const isPush = PUSH.includes(group);
+    let best = -1;
+    let bestScore = Infinity;
+    for (const d of chosen) {
+      if (mine.includes(d) || (onlyGym && !gymDays.includes(d))) continue;
+      let score = load(d);
+      if (group !== "脚" && pushDays.includes(d) !== isPush) score += 8; // keep push and pull groups on alternate days
+      if (mine.some((m) => Math.abs(dayOffset(m) - dayOffset(d)) < 2)) score += 20; // 2 days of rest between sessions of a group
+      if (preferOtherKindThan && (gymDays.includes(d) ? "gym" : "home") === preferOtherKindThan) score += 6; // back: once at home, once at the gym
+      score += dayOffset(d) / 100; // earlier day on a tie
+      if (score < bestScore) {
+        best = d;
+        bestScore = score;
+      }
+    }
+    if (best < 0) return false;
+    groupsByDay.get(best)!.push({ group, targetSets: sets });
+    placedDays.set(group, [...mine, best]);
+    return true;
+  };
+  const splitSets = (group: string, k: number, times: number): number => {
+    const total = targetOf(group);
+    return Math.floor(total / times) + (k < total % times ? 1 : 0);
+  };
+
+  for (const group of ["脚", "胸", "背中", "肩", "二頭筋", "三頭筋"]) {
+    if (group === "脚" && !gymDays.length) continue;
+    const times = Math.min(frequencyOf(frequency, group), MAX_GROUP_FREQUENCY);
+    let firstKind: "gym" | "home" | undefined;
+    let placedCount = 0;
+    for (let k = 0; k < times; k += 1) {
+      if (!place(group, splitSets(group, k, times), group === "脚", k > 0 ? firstKind : undefined)) break;
+      placedCount += 1;
+      if (k === 0) firstKind = gymDays.includes(placedDays.get(group)![0]!) ? "gym" : "home";
+    }
+    if (placedCount < times) {
+      plan.notes.push(`${group}は週${times}回の予定ですが、${group === "脚" ? "ジムの日が足りず" : "トレーニング日が足りず"}、${placedCount}回になりました。`);
+    }
   }
   if (chosen.length === 1) plan.notes.push("トレーニングできる日が1日だけのため、すべてを同じ日に入れています。量が多すぎる場合は、目標セット数を見直せます。");
 
-  const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : DEFAULT_GROUP_TARGET_SETS);
   for (const d of chosen) {
-    const groups = groupsByDay.get(d)!.map((group) => ({ group, targetSets: targetOf(group) }));
+    const groups = groupsByDay.get(d)!;
     if (!groups.length) continue;
     const slots = free(d);
     const suggested = slots.includes("eve") ? "eve" : slots.includes("pm") ? "pm" : "am";
@@ -818,6 +880,8 @@ export interface ReportInput {
   /** What the person declared for next week (see /report/plan), and the usual week. */
   planWeek?: PlanWeek | null;
   planRoutine?: BusyMap;
+  /** Days per week for each muscle group (default 1; back 2). */
+  frequency?: GroupFrequency;
 }
 
 export interface ReportFacts {
@@ -889,7 +953,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     groups,
     manualSessions,
     weekGroups: groupProgress(input.workouts, input.targets),
-    nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets),
+    nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.frequency),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
     records: detectRecords(input.workouts, input.history),
@@ -1013,6 +1077,7 @@ export const SYSTEM_PROMPT = [
   "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
   "・nextWeek は、来週の予定の骨組み（コードで作成済み）。日付・曜日・部位・目標セット数は、そのまま使い、変更や追加をしない。各部位の種目と重量・回数は、advice の内容を使い、新しい重量を作らない。",
   "・nextWeek の各日には、空いている時間（freeSlots）と、おすすめの時間帯（suggestedSlot）がある。それを添えて述べる。",
+  "・同じ部位が複数の日に出る場合、その targetSets は1回あたりの量（週の目標を回数で分けたもの）。「背中は週2回（ジムと家）」のように、回数を一言で添える。",
   "・nextWeek.source が routine のときは、「来週の予定は、いつもの予定で組みました。変更は /report/plan」と添える。unassigned の部位があれば、その理由（notes）を一言で述べる。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
@@ -1144,7 +1209,7 @@ export interface LlmEnv {
 
 const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
 const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5";
-const LLM_TIMEOUT_MS = 90_000;
+const LLM_TIMEOUT_MS = 60_000;
 
 async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<Response> {
   let response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(LLM_TIMEOUT_MS) });
@@ -1159,15 +1224,21 @@ async function callGemini(env: LlmEnv, system: string, user: string): Promise<st
   const models = [...new Set([env.GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS].filter((m): m is string => Boolean(m)))];
   let lastError = "no model tried";
   for (const model of models) {
-    const response = await postJson(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      { "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
-      {
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts: [{ text: user }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 3000 },
-      },
-    );
+    let response: Response;
+    try {
+      response = await postJson(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        { "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
+        {
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: "user", parts: [{ text: user }] }],
+          generationConfig: { temperature: 0.4, maxOutputTokens: 3000 },
+        },
+      );
+    } catch (error) {
+      lastError = `${error instanceof Error && error.name === "TimeoutError" ? "no answer in time" : "connection error"} (${model})`;
+      continue; // too slow or unreachable: try the next model
+    }
     if (response.status === 404) {
       lastError = `model ${model} not found`;
       continue; // try the next model name
