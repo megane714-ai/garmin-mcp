@@ -834,11 +834,11 @@ export const SYSTEM_PROMPT_DAILY = [
   "・全体で800文字以内。長い分析はしない。前向きで、事実に基づく一言を添える。",
   "・weekGroups は、各部位の今週のセット数と週間目標（targetSets）の進み具合。達成した部位、残りが大きい部位を、1〜2行で述べる。残りの日数で足りそうにない部位があれば、事実として伝える。",
   "・trainedToday が true：種目ごとに、今回の記録と前回（last）の違いを、1行で。records があれば、最初に褒める。",
-  "・trainedToday が false：休養日として、回復の状況（睡眠・HRVなど、あるものだけ）と、今週の進み具合を述べる。",
+  "・trainedToday が false：筋トレの記録がない、という事実だけを述べる。休養日と断定しない（まだ行っていない、または未入力の可能性がある）。休養を勧めてよいのは、睡眠・HRVなどの回復データに不足を示す事実がある場合だけ。回復の状況（あるものだけ）と、今週の進み具合を述べる。",
   "・week の sessionsSoFar と、短期の目標（goals）があれば、今週の進み具合を1行で。",
   "・睡眠が短い、HRVが低いなど、回復が不十分な事実があれば、無理をしないよう一言添える。",
   "・goals の milestones に final_week、review_due、ended_recently があれば、節目が近いことを一言で伝える。詳しい評価は週報に任せる。",
-  "構成：■今日の筋トレ（または■今日は休養日） ■からだの状態 ■今週の進み（部位ごとの週間目標を含む） ■ひとこと",
+  "構成：■今日の筋トレ（記録がない日は■今日の記録） ■からだの状態 ■今週の進み（部位ごとの週間目標を含む） ■ひとこと",
 ].join("\n");
 
 export const SYSTEM_PROMPT_GOALS = [
@@ -916,7 +916,7 @@ export function renderPlainDaily(facts: DailyFacts): string {
     for (const e of facts.today.exercises) lines.push(`・${e.exercise}：${e.sets}${e.last ? `（前回 ${e.last}）` : ""}`);
     for (const r of facts.records) lines.push(`★自己ベスト更新：${r.exercise} ${r.now}（前の最高 ${r.previousBest}）`);
   } else {
-    lines.push("・今日は休養日（筋トレの記録なし）");
+    lines.push("・今日の筋トレ記録はありません（まだ行っていない、または未入力の可能性があります）");
   }
   lines.push("");
   lines.push(`■今週の進み：${facts.week.sessionsSoFar}回 / ${facts.week.setsSoFar}セット / ボリューム ${facts.week.volumeKgSoFar}kg（先週は${facts.week.previousWeekSessions}回 / ${facts.week.previousWeekVolumeKg}kg）`);
