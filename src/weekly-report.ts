@@ -1,0 +1,953 @@
+/**
+ * Weekly training report: the parts that do not talk to Garmin.
+ *
+ *  - a small store of finished workouts (exercise, reps, weight per set) in KV,
+ *  - the weight-up rules (double progression), applied in code so they are the same every week,
+ *  - weekly volume per muscle group,
+ *  - the prompt for the AI (Gemini or Claude) and a plain-text report used if the AI is unavailable.
+ */
+
+// ---------------------------------------------------------------- Types
+
+export interface KvLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+}
+
+export interface SetEntry {
+  reps: number | null;
+  weightKg: number | null;
+  durationSec: number | null;
+  restSec: number | null;
+}
+export interface StoredExercise {
+  exercise: string;
+  category: string | null;
+  sets: SetEntry[];
+}
+export interface StoredWorkout {
+  activityId: string;
+  /** "YYYY-MM-DD" in Japan time. */
+  date: string;
+  /** The activity's name on the watch, e.g. "胸" or "二頭筋・前腕". Used as the muscle group. */
+  name: string;
+  exercises: StoredExercise[];
+  /** "manual" = typed in by the person (gym machines etc.); otherwise read from the watch. */
+  source?: "garmin" | "manual";
+}
+
+export interface ExerciseSetting {
+  /** "restpause" = the sets are broken by short pauses, so the reps are not straight sets. */
+  style?: "straight" | "restpause";
+  repMin?: number;
+  repMax?: number;
+  /** Smallest weight step in kg (dumbbells with 1 kg steps: 1). */
+  incrementKg?: number;
+}
+export type ExerciseSettings = Record<string, ExerciseSetting>;
+
+export const DEFAULT_REP_MIN = 8;
+export const DEFAULT_REP_MAX = 12;
+export const DEFAULT_INCREMENT_KG = 1;
+export const EXPECTED_GROUPS = ["胸", "背中", "肩", "脚", "二頭筋", "三頭筋"];
+
+// ---------------------------------------------------------------- Workout store
+
+const INDEX_KEY = "workouts:index";
+const SETTINGS_KEY = "exercise:settings";
+const KEEP_DAYS = 400;
+
+const round = (value: number, digits = 1): number => Math.round(value * 10 ** digits) / 10 ** digits;
+
+/** Drops sets with no reps (accidental taps) and exercises the watch could not name. */
+export function cleanWorkout(workout: StoredWorkout): { workout: StoredWorkout; removedSets: number } {
+  let removedSets = 0;
+  const exercises: StoredExercise[] = [];
+  for (const exercise of workout.exercises) {
+    const sets = exercise.sets.filter((s) => typeof s.reps === "number" && s.reps > 0);
+    removedSets += exercise.sets.length - sets.length;
+    if (!sets.length) continue;
+    if (/^category \d+/.test(exercise.exercise) || exercise.exercise === "unknown exercise") {
+      removedSets += sets.length;
+      continue;
+    }
+    exercises.push({ ...exercise, sets });
+  }
+  return { workout: { ...workout, exercises }, removedSets };
+}
+
+export async function saveWorkout(kv: KvLike, workout: StoredWorkout): Promise<void> {
+  await kv.put(`workout:${workout.activityId}`, JSON.stringify(workout), { expirationTtl: KEEP_DAYS * 86400 });
+  const index = await loadIndex(kv);
+  const next = [...index.filter((e) => e.id !== workout.activityId), { id: workout.activityId, date: workout.date }]
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 600);
+  await kv.put(INDEX_KEY, JSON.stringify(next), { expirationTtl: KEEP_DAYS * 86400 });
+}
+
+async function loadIndex(kv: KvLike): Promise<{ id: string; date: string }[]> {
+  try {
+    const parsed = JSON.parse((await kv.get(INDEX_KEY)) ?? "[]") as { id: string; date: string }[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function loadWorkout(kv: KvLike, activityId: string): Promise<StoredWorkout | null> {
+  try {
+    return JSON.parse((await kv.get(`workout:${activityId}`)) ?? "null") as StoredWorkout | null;
+  } catch {
+    return null;
+  }
+}
+
+/** A short text that changes when the date, name, exercises, weights or reps change. Used to see whether an edit reached us. */
+export function workoutFingerprint(workout: StoredWorkout): string {
+  const body = workout.exercises
+    .map((e) => `${e.exercise}:${e.sets.map((s) => `${s.weightKg ?? "-"}x${s.reps ?? "-"}`).join(",")}`)
+    .join("|");
+  return `${workout.date}#${workout.name}#${body}`;
+}
+
+export async function hasWorkout(kv: KvLike, activityId: string): Promise<boolean> {
+  return (await loadIndex(kv)).some((e) => e.id === activityId);
+}
+
+/** The ids of all stored workouts (one read). */
+export async function savedIds(kv: KvLike): Promise<Set<string>> {
+  return new Set((await loadIndex(kv)).map((e) => e.id));
+}
+
+/** Stored workouts from `sinceDate` on (inclusive), oldest first. */
+export async function loadWorkouts(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
+  const ids = (await loadIndex(kv)).filter((e) => e.date >= sinceDate);
+  const loaded = await Promise.all(
+    ids.map(async (e) => {
+      try {
+        return JSON.parse((await kv.get(`workout:${e.id}`)) ?? "null") as StoredWorkout | null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return loaded.filter((w): w is StoredWorkout => w !== null).sort((a, b) => a.date.localeCompare(b.date) || a.activityId.localeCompare(b.activityId));
+}
+
+export async function loadExerciseSettings(kv: KvLike): Promise<ExerciseSettings> {
+  try {
+    const parsed = JSON.parse((await kv.get(SETTINGS_KEY)) ?? "{}") as ExerciseSettings;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSettings): Promise<void> {
+  await kv.put(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+/** Every exercise name seen in the stored workouts (for the settings page). */
+export async function knownExercises(kv: KvLike, sinceDate: string): Promise<string[]> {
+  const names = new Set<string>();
+  for (const w of await loadWorkouts(kv, sinceDate)) for (const e of cleanWorkout(w).workout.exercises) names.add(e.exercise);
+  return [...names].sort((a, b) => a.localeCompare(b, "ja"));
+}
+
+// ---------------------------------------------------------------- Weight-up rules
+
+export type Action = "increase" | "add_reps" | "hold" | "hold_restpause" | "check_load";
+
+export interface ExerciseAdvice {
+  exercise: string;
+  group: string;
+  lastDate: string;
+  lastSets: string;
+  previous: string | null;
+  style: "straight" | "restpause";
+  repRange: [number, number];
+  action: Action;
+  currentWeightKg: number | null;
+  nextWeightKg: number | null;
+  target: string;
+  reason: string;
+}
+
+/** "12kg x 12/12/10, 15kg x 12/12" - sets with the same weight are grouped in the order done. */
+export function describeSets(sets: SetEntry[]): string {
+  const parts: { weight: number | null; reps: number[] }[] = [];
+  for (const s of sets) {
+    const last = parts[parts.length - 1];
+    if (last && last.weight === s.weightKg) last.reps.push(s.reps ?? 0);
+    else parts.push({ weight: s.weightKg, reps: [s.reps ?? 0] });
+  }
+  return parts.map((p) => `${p.weight === null || p.weight === 0 ? "自重" : `${p.weight}kg`}×${p.reps.join("/")}`).join(", ");
+}
+
+function workingWeight(sets: SetEntry[]): number | null {
+  const counts = new Map<number, number>();
+  for (const s of sets) {
+    const w = s.weightKg ?? 0;
+    counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  let best: number | null = null;
+  let bestCount = 0;
+  for (const [weight, count] of counts) {
+    if (count > bestCount || (count === bestCount && best !== null && weight > best)) {
+      best = weight;
+      bestCount = count;
+    }
+  }
+  return best === null || best === 0 ? null : best;
+}
+
+function repsAt(sets: SetEntry[], weight: number | null): number[] {
+  return sets.filter((s) => (s.weightKg ?? 0) === (weight ?? 0)).map((s) => s.reps ?? 0);
+}
+
+/** One recommendation per exercise, from the most recent session of that exercise. */
+export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSettings): ExerciseAdvice[] {
+  const sessions = new Map<string, { date: string; group: string; sets: SetEntry[] }[]>();
+  for (const raw of workouts) {
+    const { workout } = cleanWorkout(raw);
+    for (const exercise of workout.exercises) {
+      const list = sessions.get(exercise.exercise) ?? [];
+      list.push({ date: workout.date, group: workout.name, sets: exercise.sets });
+      sessions.set(exercise.exercise, list);
+    }
+  }
+
+  const result: ExerciseAdvice[] = [];
+  for (const [name, list] of sessions) {
+    const last = list[list.length - 1]!;
+    const previous = list.length > 1 ? list[list.length - 2]! : null;
+    const setting = settings[name] ?? {};
+    const style = setting.style ?? "straight";
+    const repMin = setting.repMin ?? DEFAULT_REP_MIN;
+    const repMax = setting.repMax ?? DEFAULT_REP_MAX;
+    const step = setting.incrementKg ?? DEFAULT_INCREMENT_KG;
+    const weight = workingWeight(last.sets);
+    const reps = repsAt(last.sets, weight);
+    const fewest = Math.min(...reps);
+    const allAtTop = reps.length >= 2 && reps.every((r) => r >= repMax);
+
+    let action: Action;
+    let next: number | null = weight;
+    let target: string;
+    let reason: string;
+
+    if (style === "restpause") {
+      action = "hold_restpause";
+      target = `ストレートで全セット${repMax}回`;
+      reason = `レストポーズ種目のため、連続で何回できたか分かりません。重量は据え置き。小休止なしで全セット${repMax}回に届いたら、+${step}kgにします。`;
+    } else if (allAtTop) {
+      action = "increase";
+      next = weight === null ? null : round(weight + step, 2);
+      target = `${repMin}〜${repMax}回`;
+      reason = weight === null ? `全${reps.length}セットが上限${repMax}回に到達。自重なので、負荷（ウェイトやゆっくりした動作）を足します。` : `全${reps.length}セットが上限${repMax}回に到達したため、+${step}kgにします。回数は${repMin}〜${repMax}回に戻る想定です。`;
+    } else if (reps.length < 2) {
+      action = "hold";
+      target = `全セット${repMax}回`;
+      reason = "同じ重量のセットが1つだけで、判断できません。同じ重量で複数セット行ってください。";
+    } else if (weight === null && fewest < repMin) {
+      // Bodyweight: the load cannot be lowered, so the aim is simply more reps. The range can be set per exercise.
+      action = "add_reps";
+      target = `全セット${repMin}回以上（最少は${fewest}回）`;
+      reason = `自重の種目で、最少${fewest}回です。同じ負荷のまま、回数を伸ばします。目標の回数の範囲は、種目ごとに変えられます。`;
+    } else if (fewest < repMin) {
+      const prev = previous ? repsAt(previous.sets, weight) : [];
+      const twice = prev.length >= 2 && Math.min(...prev) < repMin;
+      action = twice ? "check_load" : "hold";
+      target = `全セット${repMin}回以上`;
+      reason = twice
+        ? `2回続けて、最少回数が${repMin}回を下回りました。${weight === null ? "" : `重量を${step}kg下げるか、`}休憩を長くして、疲労や睡眠も見直してください。`
+        : `最少が${fewest}回で、下限${repMin}回に届いていません。重量は据え置きます。`;
+    } else {
+      action = "add_reps";
+      target = `全セット${repMax}回（最少は${fewest}回）`;
+      reason = `まだ全セットが${repMax}回に届いていません（最少${fewest}回）。同じ重量で、少ないセットから回数を伸ばします。`;
+    }
+
+    result.push({
+      exercise: name,
+      group: last.group,
+      lastDate: last.date,
+      lastSets: describeSets(last.sets),
+      previous: previous ? `${previous.date} ${describeSets(previous.sets)}` : null,
+      style,
+      repRange: [repMin, repMax],
+      action,
+      currentWeightKg: weight,
+      nextWeightKg: next,
+      target,
+      reason,
+    });
+  }
+  return result.sort((a, b) => a.group.localeCompare(b.group, "ja") || a.exercise.localeCompare(b.exercise, "ja"));
+}
+
+// ---------------------------------------------------------------- Manual gym entries
+
+/** The body parts offered on the gym-log page. They match EXPECTED_GROUPS, so a logged session clears the "missing" warning. */
+export const MANUAL_GROUPS = [...EXPECTED_GROUPS, "腹", "その他"];
+
+export interface ParsedGymLines {
+  exercises: StoredExercise[];
+  errors: string[];
+}
+
+function parseReps(text: string): number[] | null {
+  const compact = text.trim().replace(/セット/g, "");
+  const grid = /^(\d{1,2})\s*[×xX*]\s*(\d{1,3})$/.exec(compact);
+  if (grid) {
+    const n = Number(grid[1]);
+    const r = Number(grid[2]);
+    return n >= 1 && n <= 12 && r >= 1 && r <= 100 ? Array(n).fill(r) : null;
+  }
+  const parts = compact.split(/[,、，/\s]+/).filter(Boolean);
+  if (!parts.length || parts.length > 12) return null;
+  const reps = parts.map(Number);
+  return reps.every((r) => Number.isInteger(r) && r >= 1 && r <= 100) ? reps : null;
+}
+
+/**
+ * Reads gym lines such as "レッグプレス 100kg×12,12,10", "ラットプルダウン 45kg 3x10" or (no weight) "懸垂 8,6,5".
+ * One exercise per line. Lines that cannot be read are returned in `errors`.
+ */
+export function parseGymLines(text: string): ParsedGymLines {
+  const exercises: StoredExercise[] = [];
+  const errors: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const weighted = /^(.+?)\s+(\d+(?:\.\d+)?)\s*kg\s*[×xX*]?\s*(.+)$/i.exec(line);
+    const bare = /^(.+?)\s+(\d[\d,、，/\s×xX*]*)$/.exec(line);
+    const name = (weighted?.[1] ?? bare?.[1] ?? "").trim();
+    const weight = weighted ? Number(weighted[2]) : null;
+    const reps = weighted ? parseReps(weighted[3]!) : bare ? parseReps(bare[2]!) : null;
+    if (!name || name.length > 40 || !reps || (weight !== null && (weight < 0.5 || weight > 500))) {
+      errors.push(line.slice(0, 60));
+      continue;
+    }
+    const sets: SetEntry[] = reps.map((r) => ({ reps: r, weightKg: weight, durationSec: null, restSec: null }));
+    const same = exercises.find((e) => e.exercise === name);
+    if (same) same.sets.push(...sets);
+    else exercises.push({ exercise: name, category: null, sets });
+  }
+  return { exercises, errors };
+}
+
+/** Adds exercises to the manual session of that day and body part (one stored workout per day and part). */
+export function mergeManualWorkout(existing: StoredWorkout | null, date: string, group: string, exercises: StoredExercise[]): StoredWorkout {
+  const merged: StoredExercise[] = (existing?.exercises ?? []).map((e) => ({ ...e, sets: [...e.sets] }));
+  for (const add of exercises) {
+    const same = merged.find((e) => e.exercise === add.exercise);
+    if (same) same.sets.push(...add.sets);
+    else merged.push({ ...add, sets: [...add.sets] });
+  }
+  return { activityId: manualId(date, group), date, name: group, exercises: merged, source: "manual" };
+}
+
+export const manualId = (date: string, group: string): string => `manual-${date}-${group}`;
+
+// ---------------------------------------------------------------- Volume by muscle group
+
+export interface GroupVolume {
+  group: string;
+  sessions: number;
+  sets: number;
+  reps: number;
+  volumeKg: number;
+}
+
+export function volumeByGroup(workouts: StoredWorkout[]): GroupVolume[] {
+  const groups = new Map<string, GroupVolume>();
+  for (const raw of workouts) {
+    const { workout } = cleanWorkout(raw);
+    const entry = groups.get(workout.name) ?? { group: workout.name, sessions: 0, sets: 0, reps: 0, volumeKg: 0 };
+    entry.sessions += 1;
+    for (const e of workout.exercises) {
+      for (const s of e.sets) {
+        entry.sets += 1;
+        entry.reps += s.reps ?? 0;
+        entry.volumeKg += (s.weightKg ?? 0) * (s.reps ?? 0);
+      }
+    }
+    groups.set(workout.name, entry);
+  }
+  return [...groups.values()].map((g) => ({ ...g, volumeKg: round(g.volumeKg) })).sort((a, b) => b.sets - a.sets);
+}
+
+/** Expected muscle groups with no session name containing them. */
+export function missingGroups(volumes: GroupVolume[]): string[] {
+  return EXPECTED_GROUPS.filter((g) => !volumes.some((v) => v.group.includes(g) || (g === "脚" && v.group.includes("足"))));
+}
+
+// ---------------------------------------------------------------- Goals (long / mid / short term)
+
+export interface Goal {
+  title: string;
+  details?: string;
+  /** "YYYY-MM-DD" */
+  startDate: string;
+  endDate: string;
+  targetWeightKg?: number | null;
+  targetBodyFatPercent?: number | null;
+  sessionsPerWeek?: number | null;
+}
+export type GoalLevel = "long" | "mid" | "short";
+export type Goals = Partial<Record<GoalLevel, Goal | null>>;
+
+export const GOAL_LEVELS: { key: GoalLevel; label: string; hint: string }[] = [
+  { key: "long", label: "長期（半年〜1年）", hint: "例：体重82kg・体脂肪率20%で、胸まわりと肩を大きくする" },
+  { key: "mid", label: "中期（4〜8週間）", hint: "例：ベンチプレス系の重量を+2kg、背中と脚のセットを週10セットに" },
+  { key: "short", label: "短期（1週間）", hint: "例：今週は胸2回、背中2回、脚1回。睡眠7時間以上" },
+];
+
+const GOALS_KEY = "plan:goals";
+
+export async function loadGoals(kv: KvLike): Promise<Goals> {
+  try {
+    const parsed = JSON.parse((await kv.get(GOALS_KEY)) ?? "{}") as Goals;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveGoals(kv: KvLike, goals: Goals): Promise<void> {
+  await kv.put(GOALS_KEY, JSON.stringify(goals));
+}
+
+export function daysBetween(from: string, to: string): number {
+  return Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / 86400000);
+}
+
+export interface GoalStatus {
+  level: GoalLevel;
+  label: string;
+  title: string;
+  details: string | null;
+  startDate: string;
+  endDate: string;
+  daysTotal: number;
+  daysElapsed: number;
+  daysLeft: number;
+  percentElapsed: number;
+  state: "upcoming" | "active" | "final_week" | "ended_recently" | "ended";
+  /** "halfway" | "monthly_check" | "final_week" | "review_due" | "ended_recently": points where an evaluation is due. */
+  milestones: string[];
+  targets: { weightKg: number | null; bodyFatPercent: number | null; sessionsPerWeek: number | null };
+  progress: {
+    weight?: { target: number; current: number; remainingKg: number; neededPerWeekKg: number | null };
+    bodyFat?: { target: number; current: number; remainingPoints: number; neededPerWeekPoints: number | null };
+    sessions?: { target: number; doneThisWeek: number };
+  };
+}
+
+export interface BodyNow {
+  weightKg?: number | null;
+  bodyFatPercent?: number | null;
+}
+
+/** Where each goal stands today, worked out in code (dates, pace, milestones). */
+export function goalStatuses(goals: Goals, today: string, body: BodyNow | null = null, sessionsThisWeek = 0): GoalStatus[] {
+  const result: GoalStatus[] = [];
+  for (const { key, label } of GOAL_LEVELS) {
+    const goal = goals[key];
+    if (!goal || !goal.title || !/^\d{4}-\d{2}-\d{2}$/.test(goal.startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(goal.endDate)) continue;
+    const daysTotal = Math.max(1, daysBetween(goal.startDate, goal.endDate) + 1);
+    const daysElapsed = Math.max(0, Math.min(daysTotal, daysBetween(goal.startDate, today) + 1));
+    const daysLeft = daysBetween(today, goal.endDate);
+    const percentElapsed = Math.round((daysElapsed / daysTotal) * 100);
+    let state: GoalStatus["state"];
+    const milestones: string[] = [];
+    if (today < goal.startDate) state = "upcoming";
+    else if (daysLeft < 0) {
+      state = -daysLeft <= 7 ? "ended_recently" : "ended";
+      if (state === "ended_recently") milestones.push("ended_recently");
+    } else if (daysLeft <= 6 && daysTotal > 14) {
+      state = "final_week"; // only for goals longer than two weeks: a one-week goal is always in its last week
+      milestones.push("final_week");
+    } else state = "active";
+    if (daysLeft >= 0 && daysLeft <= 1 && today >= goal.startDate) milestones.push("review_due"); // the last day (or the day before): time to evaluate
+    if (state === "active" || state === "final_week") {
+      const before = Math.round((Math.max(0, daysElapsed - 7) / daysTotal) * 100);
+      if (key === "mid" && percentElapsed >= 50 && before < 50) milestones.push("halfway");
+      if (key === "long" && daysElapsed > 0 && daysElapsed % 28 < 7) milestones.push("monthly_check");
+    }
+
+    const weeksLeft = daysLeft > 0 ? daysLeft / 7 : 0;
+    const progress: GoalStatus["progress"] = {};
+    const wTarget = goal.targetWeightKg ?? null;
+    const fTarget = goal.targetBodyFatPercent ?? null;
+    if (wTarget !== null && typeof body?.weightKg === "number") {
+      const remaining = round(body.weightKg - wTarget, 2);
+      progress.weight = { target: wTarget, current: body.weightKg, remainingKg: remaining, neededPerWeekKg: weeksLeft > 0 ? round(-remaining / weeksLeft, 2) : null };
+    }
+    if (fTarget !== null && typeof body?.bodyFatPercent === "number") {
+      const remaining = round(body.bodyFatPercent - fTarget, 2);
+      progress.bodyFat = { target: fTarget, current: body.bodyFatPercent, remainingPoints: remaining, neededPerWeekPoints: weeksLeft > 0 ? round(-remaining / weeksLeft, 2) : null };
+    }
+    const sessionsTarget = goal.sessionsPerWeek ?? null;
+    if (sessionsTarget !== null) progress.sessions = { target: sessionsTarget, doneThisWeek: sessionsThisWeek };
+
+    result.push({
+      level: key,
+      label,
+      title: goal.title,
+      details: goal.details ?? null,
+      startDate: goal.startDate,
+      endDate: goal.endDate,
+      daysTotal,
+      daysElapsed,
+      daysLeft,
+      percentElapsed,
+      state,
+      milestones,
+      targets: { weightKg: wTarget, bodyFatPercent: fTarget, sessionsPerWeek: sessionsTarget },
+      progress,
+    });
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------- Personal records
+
+export interface RecordEntry {
+  exercise: string;
+  now: string;
+  previousBest: string | null;
+}
+
+const estimateOneRepMax = (weight: number, reps: number): number => weight * (1 + reps / 30);
+
+/** Exercises where a set beats the best earlier set (estimated 1RM, or reps for bodyweight). Needs an earlier session. */
+export function detectRecords(recent: StoredWorkout[], before: StoredWorkout[]): RecordEntry[] {
+  const best = new Map<string, { score: number; label: string; bodyweight: boolean }>();
+  const consider = (map: Map<string, { score: number; label: string; bodyweight: boolean }>, name: string, s: SetEntry) => {
+    const reps = s.reps ?? 0;
+    if (reps <= 0) return;
+    const weight = s.weightKg ?? 0;
+    const bodyweight = weight <= 0;
+    const score = bodyweight ? reps : estimateOneRepMax(weight, reps);
+    const current = map.get(name);
+    if (!current || score > current.score) map.set(name, { score, label: bodyweight ? `自重×${reps}` : `${weight}kg×${reps}`, bodyweight });
+  };
+  for (const w of before) for (const e of cleanWorkout(w).workout.exercises) for (const s of e.sets) consider(best, e.exercise, s);
+  const now = new Map<string, { score: number; label: string; bodyweight: boolean }>();
+  for (const w of recent) for (const e of cleanWorkout(w).workout.exercises) for (const s of e.sets) consider(now, e.exercise, s);
+  const records: RecordEntry[] = [];
+  for (const [name, entry] of now) {
+    const earlier = best.get(name);
+    if (!earlier) continue; // first time seen: nothing to beat
+    if (entry.score > earlier.score * 1.02 || (entry.bodyweight && entry.score > earlier.score)) records.push({ exercise: name, now: entry.label, previousBest: earlier.label });
+  }
+  return records.sort((a, b) => a.exercise.localeCompare(b.exercise, "ja"));
+}
+
+// ---------------------------------------------------------------- Facts for the weekly report
+
+export interface ReportInput {
+  periodStart: string;
+  periodEnd: string;
+  workouts: StoredWorkout[];
+  /** Workouts from before this week, for the weight-up rules. */
+  history: StoredWorkout[];
+  settings: ExerciseSettings;
+  /** Plain summaries from Garmin and the scale (sleep, HRV, body weight ...). Passed through as is. */
+  recovery?: Record<string, unknown> | null;
+  body?: Record<string, unknown> | null;
+  /** Free-text lines the person sent for sessions the watch did not record (gym machines etc.). */
+  manualLogs?: string[];
+  goal?: string;
+  goals?: Goals;
+}
+
+export interface ReportFacts {
+  kind: "weekly";
+  goal: string;
+  period: { start: string; end: string };
+  sessions: number;
+  totalSets: number;
+  totalReps: number;
+  totalVolumeKg: number;
+  groups: GroupVolume[];
+  /** Sessions typed in by hand (gym machines). They are already counted in sessions, groups and advice. */
+  manualSessions: number;
+  missingGroups: string[];
+  advice: ExerciseAdvice[];
+  records: RecordEntry[];
+  goals: GoalStatus[];
+  recovery: Record<string, unknown> | null;
+  body: Record<string, unknown> | null;
+  manualLogs: string[];
+  dataNotes: string[];
+}
+
+/** Notes on which recovery measures are not in the data (looked up by name in the JSON, so a missing one is reported, never guessed). */
+export function recoveryGaps(recovery: Record<string, unknown> | null | undefined): string[] {
+  if (recovery === undefined || recovery === null) return ["睡眠などの回復データは取得できませんでした。"];
+  const text = JSON.stringify(recovery);
+  const checks: [RegExp, string][] = [
+    [/sleep/i, "睡眠"],
+    [/hrv/i, "HRV"],
+    [/stress/i, "ストレス"],
+    [/body.?battery/i, "Body Battery"],
+    [/spo2|oxygen/i, "SpO2"],
+  ];
+  const missing = checks.filter(([re]) => !re.test(text)).map(([, label]) => label);
+  return missing.length ? [`回復データのうち、次の項目は今回取得できていません：${missing.join("・")}。`] : [];
+}
+
+function bodyNow(body: Record<string, unknown> | null | undefined): BodyNow | null {
+  const latest = (body as { latest?: BodyNow } | null | undefined)?.latest;
+  return latest && typeof latest === "object" ? latest : null;
+}
+
+export function buildFacts(input: ReportInput): ReportFacts {
+  const groups = volumeByGroup(input.workouts);
+  const all = [...input.history, ...input.workouts];
+  const dataNotes: string[] = [];
+  const removed = input.workouts.reduce((n, w) => n + cleanWorkout(w).removedSets, 0);
+  if (removed) dataNotes.push(`回数0や種目不明のセットが${removed}件あり、除外しました（誤タップの可能性）。`);
+  if (!input.workouts.length) dataNotes.push("この期間に、時計で記録された筋トレがありません。");
+  const manualSessions = input.workouts.filter((w) => w.source === "manual").length;
+  if (!manualSessions && !(input.manualLogs ?? []).length) dataNotes.push("時計に記録していない筋トレ（ジムのマシンなど）は、手入力がないため含まれていません。");
+  dataNotes.push(...recoveryGaps(input.recovery));
+  if (input.body === undefined || input.body === null) dataNotes.push("体組成のデータは取得できませんでした。");
+  if (input.recovery === undefined || input.recovery === null) dataNotes.push("睡眠などの回復データは取得できませんでした。");
+  const goals = goalStatuses(input.goals ?? {}, input.periodEnd, bodyNow(input.body), input.workouts.length);
+  if (!goals.length) dataNotes.push("目標が未設定です（/report/goals で、長期・中期・短期を設定できます）。");
+  return {
+    kind: "weekly",
+    goal: input.goal ?? "筋肥大",
+    period: { start: input.periodStart, end: input.periodEnd },
+    sessions: input.workouts.length,
+    totalSets: groups.reduce((n, g) => n + g.sets, 0),
+    totalReps: groups.reduce((n, g) => n + g.reps, 0),
+    totalVolumeKg: round(groups.reduce((n, g) => n + g.volumeKg, 0)),
+    groups,
+    manualSessions,
+    missingGroups: missingGroups(groups),
+    advice: adviseExercises(all, input.settings),
+    records: detectRecords(input.workouts, input.history),
+    goals,
+    recovery: input.recovery ?? null,
+    body: input.body ?? null,
+    manualLogs: input.manualLogs ?? [],
+    dataNotes,
+  };
+}
+
+// ---------------------------------------------------------------- Facts for the daily report
+
+export interface DailyInput {
+  /** The training day being reported, "YYYY-MM-DD". */
+  date: string;
+  weekStart: string;
+  /** Workouts of that day. */
+  today: StoredWorkout[];
+  /** All workouts from weekStart through the day (including that day). */
+  weekSoFar: StoredWorkout[];
+  /** The seven days before weekStart, for comparison. */
+  previousWeek: StoredWorkout[];
+  /** Workouts before the day, for "last time" and records. */
+  history: StoredWorkout[];
+  settings: ExerciseSettings;
+  recovery?: Record<string, unknown> | null;
+  body?: Record<string, unknown> | null;
+  manualLogs?: string[];
+  goals?: Goals;
+}
+
+export interface DailyFacts {
+  kind: "daily";
+  date: string;
+  trainedToday: boolean;
+  today: {
+    sessions: number;
+    groups: string[];
+    sets: number;
+    reps: number;
+    volumeKg: number;
+    exercises: { exercise: string; sets: string; last: string | null }[];
+  };
+  records: RecordEntry[];
+  week: { start: string; sessionsSoFar: number; setsSoFar: number; volumeKgSoFar: number; previousWeekVolumeKg: number; previousWeekSessions: number };
+  goals: GoalStatus[];
+  recovery: Record<string, unknown> | null;
+  body: Record<string, unknown> | null;
+  manualLogsToday: string[];
+  dataNotes: string[];
+}
+
+export function buildDailyFacts(input: DailyInput): DailyFacts {
+  const volumes = volumeByGroup(input.today);
+  const week = volumeByGroup(input.weekSoFar);
+  const previous = volumeByGroup(input.previousWeek);
+  const lastByExercise = new Map<string, string>();
+  for (const w of input.history) for (const e of cleanWorkout(w).workout.exercises) lastByExercise.set(e.exercise, `${w.date} ${describeSets(e.sets)}`);
+  const exercises: DailyFacts["today"]["exercises"] = [];
+  for (const w of input.today) {
+    for (const e of cleanWorkout(w).workout.exercises) exercises.push({ exercise: e.exercise, sets: describeSets(e.sets), last: lastByExercise.get(e.exercise) ?? null });
+  }
+  const dataNotes: string[] = [];
+  const goals = goalStatuses(input.goals ?? {}, input.date, bodyNow(input.body), input.weekSoFar.length);
+  dataNotes.push(...recoveryGaps(input.recovery));
+  return {
+    kind: "daily",
+    date: input.date,
+    trainedToday: input.today.length > 0,
+    today: {
+      sessions: input.today.length,
+      groups: [...new Set(input.today.map((w) => w.name))],
+      sets: volumes.reduce((n, g) => n + g.sets, 0),
+      reps: volumes.reduce((n, g) => n + g.reps, 0),
+      volumeKg: round(volumes.reduce((n, g) => n + g.volumeKg, 0)),
+      exercises,
+    },
+    records: detectRecords(input.today, input.history),
+    week: {
+      start: input.weekStart,
+      sessionsSoFar: input.weekSoFar.length,
+      setsSoFar: week.reduce((n, g) => n + g.sets, 0),
+      volumeKgSoFar: round(week.reduce((n, g) => n + g.volumeKg, 0)),
+      previousWeekVolumeKg: round(previous.reduce((n, g) => n + g.volumeKg, 0)),
+      previousWeekSessions: input.previousWeek.length,
+    },
+    goals: goals.filter((g) => g.level !== "long" || g.milestones.length > 0),
+    recovery: input.recovery ?? null,
+    body: input.body ?? null,
+    manualLogsToday: input.manualLogs ?? [],
+    dataNotes,
+  };
+}
+
+// ---------------------------------------------------------------- Prompts
+
+const COMMON_RULES = [
+  "・数字（重量・回数・セット数・体重など）は、JSONの値をそのまま使う。計算や推測で新しい数字を作らない。",
+  "・足りないデータは、正直に伝える。想像で補わない。",
+  "・痛みや怪我の話は、医師に相談するよう促す。診断や治療の助言はしない。",
+  "・取得できないデータ（筋肉量・体水分・内臓脂肪・基礎代謝など）は、推測で述べない。",
+  "・manualSessions（手入力のジム記録）は、時計の記録と同じ重みで評価する。重量と回数は、そのまま使う。",
+  "・プレーンテキスト。Markdown記号（#、*、**、表）は使わない。見出しは「■」、箇条書きは「・」を使う。",
+];
+
+export const SYSTEM_PROMPT = [
+  "あなたは、筋肥大を目標にする人のための、慎重で実務的なトレーニングコーチです。",
+  "渡されたJSONの事実だけを使い、日本語でTelegram用の週報（1週間の総括）を書きます。",
+  "守ること：",
+  ...COMMON_RULES,
+  "・adviceの action と nextWeightKg は、コードが決めた結論。変更しない。理由を、短く分かりやすく言い換える。",
+  "・action が hold_restpause の種目は、重量アップを勧めない。",
+  "・睡眠の平均が6時間未満、またはHRVが明らかに下がっている週は、重量アップより回復を優先するよう添える。",
+  "・missingGroups や dataNotes は、評価の限界として伝える。",
+  "・週のセット数の目安は、各部位で10〜20セット程度。多すぎる部位と少なすぎる部位を、事実に基づいて指摘する。",
+  "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
+  "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
+  "・goals（長期・中期・短期）の扱い：",
+  "　- milestones に final_week、review_due、ended_recently のいずれかがある目標は、節目の評価。progress の数字で達成度を述べ、次の同じ期間の目標案を1つ提案する。",
+  "　- milestones に halfway があれば、中間チェック。percentElapsed と progress（必要なペース neededPerWeek…）で、順調か遅れているかを述べる。",
+  "　- monthly_check は、長期目標の月次の確認。一言で足りる。",
+  "　- 短期（1週間）の目標があれば、今週の実績との差を述べる。なければ、来週の短期目標案を1つ提案する。",
+  "　- 目標が未設定なら、設定を促す一文だけを添える。",
+  "・体重・体脂肪の評価では、筋肉量は取得できないため、増減だけを事実として述べる。leanMassKgCalculated は計算値で、筋肉・骨・水分を含む。",
+  "形式：全体で2500文字以内。スマホで読みやすいように短く。",
+  "構成：■今週のまとめ ■重量・回数の調整（種目ごと） ■部位別のバランス ■回復とからだ ■目標の進み具合 ■来週の提案 ■データの注意点",
+].join("\n");
+
+export const SYSTEM_PROMPT_DAILY = [
+  "あなたは、筋肥大を目標にする人を、毎日励ます、慎重で実務的なトレーニングコーチです。",
+  "渡されたJSONの事実だけを使い、日本語でTelegram用の日報（簡易版）を書きます。",
+  "守ること：",
+  ...COMMON_RULES,
+  "・全体で600文字以内。長い分析はしない。前向きで、事実に基づく一言を添える。",
+  "・trainedToday が true：種目ごとに、今回の記録と前回（last）の違いを、1行で。records があれば、最初に褒める。",
+  "・trainedToday が false：休養日として、回復の状況（睡眠・HRVなど、あるものだけ）と、今週の進み具合を述べる。",
+  "・week の sessionsSoFar と、短期の目標（goals）があれば、今週の進み具合を1行で。",
+  "・睡眠が短い、HRVが低いなど、回復が不十分な事実があれば、無理をしないよう一言添える。",
+  "・goals の milestones に final_week、review_due、ended_recently があれば、節目が近いことを一言で伝える。詳しい評価は週報に任せる。",
+  "構成：■今日の筋トレ（または■今日は休養日） ■からだの状態 ■今週の進み ■ひとこと",
+].join("\n");
+
+export const SYSTEM_PROMPT_GOALS = [
+  "あなたは、筋肥大を目標にする人の、目標設定と見直しを手伝う、慎重で実務的なトレーニングコーチです。",
+  "渡されたJSONの事実だけを使い、日本語でTelegram用の「目標の確認と見直し」を書きます。",
+  "守ること：",
+  ...COMMON_RULES,
+  "・goals の各目標について、期間の経過（percentElapsed）、progress の数字、milestones から、達成度と順調かどうかを述べる。",
+  "・目標が未設定の層（長期・中期・短期）があれば、現在の体重・体脂肪・週の回数の実績をもとに、現実的な案を1つずつ出す。期間は、長期0.5〜1年、中期4〜8週間、短期1週間を目安にする。",
+  "・案には、期間・数値（体重、体脂肪率、週の回数など、データにあるもの）・やることを含める。筋肉量の目標は、測れないため立てない。",
+  "・これは提案。設定はまだされていないので、「目標ページで設定してください」と添える。",
+  "形式：全体で2000文字以内。構成：■現在地 ■いまの目標の評価 ■見直し・新しい目標の案 ■データの注意点",
+].join("\n");
+
+export function buildGoalReviewPrompt(facts: ReportFacts): string {
+  return `次の事実から、目標の確認と見直しを書いてください。体重・体脂肪・目標は、直近の値です。\n\n${JSON.stringify({ goal: facts.goal, period: facts.period, sessions: facts.sessions, goals: facts.goals, body: facts.body, recovery: facts.recovery, groups: facts.groups, dataNotes: facts.dataNotes })}`;
+}
+
+export function buildUserPrompt(facts: ReportFacts | DailyFacts): string {
+  return facts.kind === "daily" ? `次の事実から、今日の日報を書いてください。\n\n${JSON.stringify(facts)}` : `次の事実から、今週の週報を書いてください。\n\n${JSON.stringify(facts)}`;
+}
+
+const ACTION_LABEL: Record<Action, string> = {
+  increase: "重量アップ",
+  add_reps: "回数を伸ばす",
+  hold: "据え置き",
+  hold_restpause: "据え置き（レストポーズ）",
+  check_load: "要見直し",
+};
+
+const GOAL_STATE_LABEL: Record<GoalStatus["state"], string> = {
+  upcoming: "開始前",
+  active: "進行中",
+  final_week: "最終週",
+  ended_recently: "期間終了（評価の時期）",
+  ended: "期間終了",
+};
+
+/** A report without AI: always available, used when the AI call fails. */
+export function renderPlainReport(facts: ReportFacts): string {
+  const lines: string[] = [];
+  lines.push(`■週報（${facts.period.start}〜${facts.period.end}）`);
+  lines.push(`目標：${facts.goal}`);
+  lines.push(`・筋トレ ${facts.sessions}回 / ${facts.totalSets}セット / ${facts.totalReps}回 / ボリューム ${facts.totalVolumeKg}kg`);
+  for (const r of facts.records) lines.push(`・自己ベスト更新：${r.exercise} ${r.now}（前の最高 ${r.previousBest}）`);
+  lines.push("");
+  lines.push("■重量・回数の調整");
+  for (const a of facts.advice) {
+    const next = a.action === "increase" && a.nextWeightKg !== null ? `→ ${a.nextWeightKg}kg` : "";
+    lines.push(`・${a.exercise}：${ACTION_LABEL[a.action]} ${next}`.trim());
+    lines.push(`　前回 ${a.lastSets}`);
+    lines.push(`　${a.reason}`);
+  }
+  lines.push("");
+  lines.push("■部位別（記録されたセット数）");
+  for (const g of facts.groups) lines.push(`・${g.group}：${g.sets}セット（${g.sessions}回）`);
+  if (facts.missingGroups.length) lines.push(`・記録なし：${facts.missingGroups.join("、")}`);
+  if (facts.goals.length) {
+    lines.push("");
+    lines.push("■目標の進み具合");
+    for (const g of facts.goals) lines.push(`・${g.label}「${g.title}」：${GOAL_STATE_LABEL[g.state]}（${g.percentElapsed}%経過、残り${Math.max(0, g.daysLeft)}日）`);
+  }
+  if (facts.dataNotes.length) {
+    lines.push("");
+    lines.push("■データの注意点");
+    for (const n of facts.dataNotes) lines.push(`・${n}`);
+  }
+  return lines.join("\n");
+}
+
+export function renderPlainDaily(facts: DailyFacts): string {
+  const lines: string[] = [`■日報（${facts.date}）`];
+  if (facts.trainedToday) {
+    lines.push(`・筋トレ ${facts.today.sessions}回（${facts.today.groups.join("・")}） / ${facts.today.sets}セット / ボリューム ${facts.today.volumeKg}kg`);
+    for (const e of facts.today.exercises) lines.push(`・${e.exercise}：${e.sets}${e.last ? `（前回 ${e.last}）` : ""}`);
+    for (const r of facts.records) lines.push(`★自己ベスト更新：${r.exercise} ${r.now}（前の最高 ${r.previousBest}）`);
+  } else {
+    lines.push("・今日は休養日（筋トレの記録なし）");
+  }
+  lines.push("");
+  lines.push(`■今週の進み：${facts.week.sessionsSoFar}回 / ${facts.week.setsSoFar}セット / ボリューム ${facts.week.volumeKgSoFar}kg（先週は${facts.week.previousWeekSessions}回 / ${facts.week.previousWeekVolumeKg}kg）`);
+  for (const g of facts.goals) lines.push(`・${g.label}「${g.title}」：${GOAL_STATE_LABEL[g.state]}（残り${Math.max(0, g.daysLeft)}日）`);
+  if (facts.dataNotes.length) for (const n of facts.dataNotes) lines.push(`・${n}`);
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------- AI callers
+
+export interface LlmEnv {
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  ANTHROPIC_API_KEY?: string;
+  ANTHROPIC_MODEL?: string;
+}
+
+const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash"];
+const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5";
+const LLM_TIMEOUT_MS = 90_000;
+
+async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<Response> {
+  let response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(LLM_TIMEOUT_MS) });
+  if (response.status === 429 || response.status === 503) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(LLM_TIMEOUT_MS) });
+  }
+  return response;
+}
+
+async function callGemini(env: LlmEnv, system: string, user: string): Promise<string> {
+  const models = [...new Set([env.GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS].filter((m): m is string => Boolean(m)))];
+  let lastError = "no model tried";
+  for (const model of models) {
+    const response = await postJson(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      { "x-goog-api-key": env.GEMINI_API_KEY ?? "" },
+      {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: user }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 3000 },
+      },
+    );
+    if (response.status === 404) {
+      lastError = `model ${model} not found`;
+      continue; // try the next model name
+    }
+    if (!response.ok) throw new Error(`Gemini HTTP ${response.status}`);
+    const json = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+    const text = (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
+    if (!text) throw new Error("Gemini returned no text");
+    return text;
+  }
+  throw new Error(`Gemini: ${lastError}`);
+}
+
+async function callAnthropic(env: LlmEnv, system: string, user: string): Promise<string> {
+  const response = await postJson(
+    "https://api.anthropic.com/v1/messages",
+    { "x-api-key": env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
+    { model: env.ANTHROPIC_MODEL || ANTHROPIC_DEFAULT_MODEL, max_tokens: 3000, temperature: 0.4, system, messages: [{ role: "user", content: user }] },
+  );
+  if (!response.ok) throw new Error(`Claude HTTP ${response.status}`);
+  const json = (await response.json()) as { content?: { type: string; text?: string }[] };
+  const text = (json.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("").trim();
+  if (!text) throw new Error("Claude returned no text");
+  return text;
+}
+
+/** Writes a report with Gemini (if its key is set) or Claude. Throws when no AI is configured or the call fails. */
+export async function writeWithAi(env: LlmEnv, facts: ReportFacts | DailyFacts): Promise<{ text: string; provider: string }> {
+  return askAi(env, facts.kind === "daily" ? SYSTEM_PROMPT_DAILY : SYSTEM_PROMPT, buildUserPrompt(facts));
+}
+
+async function askAi(env: LlmEnv, system: string, user: string): Promise<{ text: string; provider: string }> {
+  if (env.GEMINI_API_KEY) return { text: await callGemini(env, system, user), provider: "gemini" };
+  if (env.ANTHROPIC_API_KEY) return { text: await callAnthropic(env, system, user), provider: "claude" };
+  throw new Error("No AI key is set (GEMINI_API_KEY or ANTHROPIC_API_KEY).");
+}
+
+/** The final text: the AI's report, or the plain one (with a note) if the AI is unavailable. */
+export async function composeReport(env: LlmEnv, facts: ReportFacts | DailyFacts): Promise<{ text: string; provider: string }> {
+  try {
+    return await writeWithAi(env, facts);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "error";
+    const plain = facts.kind === "daily" ? renderPlainDaily(facts) : renderPlainReport(facts);
+    return { text: `${plain}\n\n（AIによる文章化に失敗したため、集計のみを送ります：${reason}）`, provider: "none" };
+  }
+}
+
+/** The goal review text (AI only; without an AI the plain goal lines are sent). */
+export async function composeGoalReview(env: LlmEnv, facts: ReportFacts): Promise<{ text: string; provider: string }> {
+  try {
+    return await askAi(env, SYSTEM_PROMPT_GOALS, buildGoalReviewPrompt(facts));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "error";
+    const lines = facts.goals.length ? facts.goals.map((g) => `・${GOAL_STATE_LABEL[g.state]}：${g.title}`) : ["・目標が未設定です。"];
+    return { text: `■目標の確認\n${lines.join("\n")}\n\n（AIによる文章化に失敗したため、一覧のみです：${reason}）`, provider: "none" };
+  }
+}
+
+// ---- END OF weekly-report.ts ----
