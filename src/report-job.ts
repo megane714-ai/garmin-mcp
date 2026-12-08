@@ -23,6 +23,10 @@ import {
   buildDailyFacts,
   buildFacts,
   composeGoalReview,
+  loadPlanDays,
+  nextMondayAfter,
+  savePlanDays,
+  type PlanDays,
   correctExercise,
   DEFAULT_GROUP_TARGET_SETS,
   EXPECTED_GROUPS,
@@ -331,6 +335,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     manualLogs: await loadManualLogs(kv, start),
     goals: await loadGoals(kv),
     targets: await loadGroupTargets(kv),
+    planDays: await loadPlanDays(kv),
   });
 }
 
@@ -506,7 +511,7 @@ async function sameText(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
+const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/plan">来週の予定</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
 
 function page(title: string, body: string, status = 200): Response {
   const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
@@ -611,6 +616,34 @@ ${PASSWORD_FIELD}
   );
 }
 
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+const WEEKDAY_NAMES = ["日", "月", "火", "水", "木", "金", "土"];
+
+async function planPage(kv: KvLike, today: string, text = ""): Promise<Response> {
+  const weekStart = nextMondayAfter(today);
+  const saved = await loadPlanDays(kv);
+  const same = saved?.weekStart === weekStart;
+  const row = (prefix: string, picked: number[]): string =>
+    WEEK_ORDER.map(
+      (d) => `<label style="display:inline-block;margin:.3rem .8rem .3rem 0"><input type="checkbox" name="${prefix}${d}" value="1"${picked.includes(d) ? " checked" : ""}> ${WEEKDAY_NAMES[d]}</label>`,
+    ).join("");
+  const status = !saved ? "まだ申告がありません。" : same ? "この週の申告は済んでいます。" : "この週は未申告です。前回の曜日を、そのまま引き継ぎます。";
+  return page(
+    "来週の予定",
+    `${note(text)}<p>来週（${escapeHtml(weekStart)} の週）に、トレーニングできそうな曜日を選びます。週報の「来週の予定」に使われます。${status}</p>
+<form method="post" action="/report/plan">
+<h2>ジムに行けそうな日</h2>
+<div>${row("g_", saved?.gymDays ?? [])}</div>
+<p style="font-size:14px">脚と背中は、ジムの日に入れます。2日以上選ぶと、脚と背中が別の日になります。</p>
+<h2>ジム以外で、時計で筋トレできる日</h2>
+<div>${row("h_", saved?.homeDays ?? [])}</div>
+<p style="font-size:14px">胸・三頭筋・肩・二頭筋を、この日に分けて入れます。同じ曜日を、両方に選んだ場合は、ジムの日になります。</p>
+${PASSWORD_FIELD}
+<button type="submit">保存する</button>
+</form>`,
+  );
+}
+
 async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
   const targets = await loadGroupTargets(kv);
   const rows = EXPECTED_GROUPS.map(
@@ -690,13 +723,13 @@ function readGoals(form: FormData): { goals: Goals; error?: string } {
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets"].includes(path)) return null;
+  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   const kv = kvBinding;
   const now = new Date();
   const today = japanTime(now).date;
   const show = (text = ""): Promise<Response> | Response =>
-    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : path === "/report/targets" ? targetsPage(kv, text) : exercisesPage(kv, today, text);
+    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : path === "/report/targets" ? targetsPage(kv, text) : path === "/report/plan" ? planPage(kv, today, text) : exercisesPage(kv, today, text);
 
   if (request.method === "GET") return show();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
@@ -745,6 +778,13 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     await saveWorkout(kv, merged);
     const sets = parsed.exercises.reduce((n, e) => n + e.sets.length, 0);
     return logPage(today, `${date} ${group}：${parsed.exercises.length}種目・${sets}セットを追加しました。次のレポートに含まれます。`);
+  }
+
+  if (path === "/report/plan") {
+    const pick = (prefix: string): number[] => WEEK_ORDER.filter((d) => form.get(`${prefix}${d}`) === "1");
+    const plan: PlanDays = { weekStart: nextMondayAfter(today), gymDays: pick("g_"), homeDays: pick("h_") };
+    await savePlanDays(kv, plan);
+    return planPage(kv, today, "保存しました。");
   }
 
   if (path === "/report/targets") {
