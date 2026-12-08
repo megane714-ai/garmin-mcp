@@ -895,6 +895,10 @@ async function callGemini(env: LlmEnv, system: string, user: string): Promise<st
       lastError = `model ${model} not found`;
       continue; // try the next model name
     }
+    if (response.status === 429 || response.status >= 500) {
+      lastError = `HTTP ${response.status} (${model})`;
+      continue; // busy: try the next model
+    }
     if (!response.ok) throw new Error(`Gemini HTTP ${response.status}`);
     const json = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
     const text = (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("").trim();
