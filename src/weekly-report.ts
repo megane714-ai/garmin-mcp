@@ -625,11 +625,32 @@ const PUSH = ["胸", "三頭筋", "肩"];
 const PULL = ["背中", "二頭筋"];
 
 /**
+ * Weekdays the person usually trains at the gym, read from the manually logged (gym) sessions of the last 5 weeks.
+ * A weekday counts when it has at least 2 such sessions (or 1, if there is only 1 gym session in all). The most frequent come first.
+ */
+export function inferGymDays(recent: StoredWorkout[], today: string, count: number): number[] {
+  const from = shiftDate(today, -34);
+  const tally = new Map<number, number>();
+  for (const w of recent) {
+    if (w.source !== "manual" || w.date < from || w.date > today) continue;
+    const weekday = new Date(`${w.date}T00:00:00Z`).getUTCDay();
+    tally.set(weekday, (tally.get(weekday) ?? 0) + 1);
+  }
+  const total = [...tally.values()].reduce((a, b) => a + b, 0);
+  const minimum = total <= 1 ? 1 : 2;
+  return [...tally.entries()]
+    .filter(([, n]) => n >= minimum)
+    .sort((a, b) => b[1] - a[1] || dayOffset(a[0]) - dayOffset(b[0]))
+    .slice(0, Math.max(1, count))
+    .map(([d]) => d);
+}
+
+/**
  * The skeleton of next week, built in code. Training days: the gym candidate days that have a free slot, plus other free days
  * spread out to about four days in all. Legs go to a gym day (machines); the other groups alternate push (胸・三頭筋・肩) and
  * pull (背中・二頭筋) over the days, each group once, with the weekly target sets. The AI only words it.
  */
-export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine: BusyMap = DEFAULT_ROUTINE, targets: GroupTargets = {}, placement: GroupPlacement = {}): NextWeekPlan {
+export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine: BusyMap = DEFAULT_ROUTINE, targets: GroupTargets = {}, placement: GroupPlacement = {}, recent: StoredWorkout[] = []): NextWeekPlan {
   if (Number.isNaN(new Date(`${today}T00:00:00Z`).getTime())) {
     return { weekStart: "", weekEnd: "", source: "routine", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
   }
@@ -640,7 +661,11 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
   const free = (weekday: number): Slot[] => SLOTS.filter((s) => !busy[String(weekday)]!.includes(s));
   const weekdays = [1, 2, 3, 4, 5, 6, 0];
   const usable = weekdays.filter((d) => free(d).length > 0);
-  const gymAsked = [...new Set(saved?.gymDays ?? [])].sort((a, b) => dayOffset(a) - dayOffset(b));
+  const gymWanted = Math.max(1, ...EXPECTED_GROUPS.map((g) => placementOf(placement, g).gym));
+  const inferred = declared ? [] : inferGymDays(recent, today, gymWanted);
+  const gymFrom = declared ? saved!.gymDays : inferred.length ? inferred : saved?.gymDays ?? [];
+  if (!declared && inferred.length) plan.notes.push(`ジムの日は、最近のジム記録から${inferred.map((d) => `${WEEKDAY_LABELS[d]}曜`).join("・")}と推定しました。`);
+  const gymAsked = [...new Set(gymFrom)].sort((a, b) => dayOffset(a) - dayOffset(b));
   const gymDays = gymAsked.filter((d) => usable.includes(d));
   for (const d of gymAsked) if (!usable.includes(d)) plan.notes.push(`${WEEKDAY_LABELS[d]}曜は、ジムの候補日でしたが、空いている時間がないため外しました。`);
 
@@ -991,6 +1016,8 @@ export interface ReportFacts {
   body: Record<string, unknown> | null;
   manualLogs: string[];
   dataNotes: string[];
+  /** Suggestions for targets and goals, already worded (added by the job; see auto-suggest.ts). */
+  suggestionsText?: string;
 }
 
 /** Notes on which recovery measures are not in the data (looked up by name in the JSON, so a missing one is reported, never guessed). */
@@ -1038,7 +1065,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     groups,
     manualSessions,
     weekGroups: groupProgress(input.workouts, input.targets),
-    nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.placement),
+    nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.placement, [...input.history, ...input.workouts]),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
     records: detectRecords(input.workouts, input.history),
@@ -1242,7 +1269,7 @@ export function renderNextWeekPlan(facts: ReportFacts): string {
   }).filter((x): x is string => x !== null);
   if (counts.length) lines.push(`・回数：${counts.join(" ")}`);
   for (const n of plan.notes) lines.push(`・${n}`);
-  if (plan.source === "routine") lines.push("・来週の予定は、いつもの予定で組みました。変更は /report/plan で申告できます。");
+  if (plan.source === "routine") lines.push("・申告がないため、いつもの予定と最近の記録から自動で組みました。変えたい日があるときだけ /report/plan で申告してください。");
   return lines.join("\n");
 }
 
@@ -1266,6 +1293,7 @@ export function renderPlainReport(facts: ReportFacts): string {
   if (facts.missingGroups.length) lines.push(`・記録なし：${facts.missingGroups.join("、")}`);
   lines.push("");
   lines.push(renderNextWeekPlan(facts));
+  if (facts.suggestionsText) lines.push("", facts.suggestionsText);
   if (facts.goals.length) {
     lines.push("");
     lines.push("■目標の進み具合");
@@ -1391,7 +1419,7 @@ export async function composeReport(env: LlmEnv, facts: ReportFacts | DailyFacts
   try {
     const written = await writeWithAi(env, facts);
     // the weekly report's plan for next week is added by code, not written by the AI
-    return facts.kind === "weekly" ? { ...written, text: `${written.text}\n\n${renderNextWeekPlan(facts)}` } : written;
+    return facts.kind === "weekly" ? { ...written, text: `${written.text}\n\n${renderNextWeekPlan(facts)}${facts.suggestionsText ? `\n\n${facts.suggestionsText}` : ""}` } : written;
   } catch (error) {
     const reason = error instanceof Error ? error.message : "error";
     const plain = facts.kind === "daily" ? renderPlainDaily(facts) : renderPlainReport(facts);
