@@ -1160,10 +1160,8 @@ export const SYSTEM_PROMPT = [
   "・missingGroups や dataNotes は、評価の限界として伝える。",
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。器具が不明な場合は、ダンベルや自重でできるものを優先する。",
-  "・nextWeek は、来週の予定の骨組み（コードで作成済み）。日付・曜日・部位・目標セット数は、そのまま使い、変更や追加をしない。各部位の種目と重量・回数は、advice の内容を使い、新しい重量を作らない。",
-  "・nextWeek の各日には、空いている時間（freeSlots）と、おすすめの時間帯（suggestedSlot）がある。それを添えて述べる。",
-  "・同じ部位が複数の日に出る場合、その targetSets は1回あたりの量（週の目標を回数で分けたもの）。各部位の where（gym＝ジム、home＝家）を使い、「胸は週3回（家2回・ジム1回）」のように、回数と場所を一言で添える。",
-  "・nextWeek.source が routine のときは、「来週の予定は、いつもの予定で組みました。変更は /report/plan」と添える。unassigned の部位があれば、その理由（notes）を一言で述べる。",
+  "・来週の予定（日ごとの部位・セット数・時間帯）は、コードが、あなたの文章の後ろに「■来週の予定」として追記する。同じ日程や数字は、書かない。nextWeek.notes に注意があれば、「■来週に向けて」で、一言だけ触れる。",
+  "・重量・回数の調整は、1種目につき最大2行。部位別のセット数は、1部位1行にする。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
   "　- milestones に final_week、review_due、ended_recently のいずれかがある目標は、節目の評価。progress の数字で達成度を述べ、次の同じ期間の目標案を1つ提案する。",
@@ -1173,7 +1171,7 @@ export const SYSTEM_PROMPT = [
   "　- 目標が未設定なら、設定を促す一文だけを添える。",
   "・体重・体脂肪の評価では、筋肉量は取得できないため、増減だけを事実として述べる。leanMassKgCalculated は計算値で、筋肉・骨・水分を含む。",
   "形式：全体で2500文字以内。スマホで読みやすいように短く。",
-  "構成：■今週のまとめ ■重量・回数の調整（種目ごと） ■部位別のバランス ■回復とからだ ■目標の進み具合 ■来週の予定 ■データの注意点",
+  "構成：■今週のまとめ ■重量・回数の調整（種目ごと） ■部位別のバランス ■回復とからだ ■目標の進み具合 ■来週に向けて ■データの注意点",
 ].join("\n");
 
 export const SYSTEM_PROMPT_DAILY = [
@@ -1228,6 +1226,26 @@ const GOAL_STATE_LABEL: Record<GoalStatus["state"], string> = {
 };
 
 /** A report without AI: always available, used when the AI call fails. */
+/** The "next week" section, written in code from the plan (never by the AI, so dates and numbers cannot drift). */
+export function renderNextWeekPlan(facts: ReportFacts): string {
+  const plan = facts.nextWeek;
+  const lines: string[] = [`■来週の予定（${plan.weekStart.slice(5).replace("-", "/")}〜${plan.weekEnd.slice(5).replace("-", "/")}）`];
+  for (const d of plan.days) {
+    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}・${d.suggestedSlot}）${d.kind === "gym" ? "ジム" : "家"}：${d.groups.map((g) => `${g.group} ${g.targetSets}`).join(" / ")}（計${d.totalSets}セット）`);
+  }
+  const counts = EXPECTED_GROUPS.map((group) => {
+    const sessions = plan.days.flatMap((d) => d.groups).filter((g) => g.group === group);
+    if (!sessions.length) return null;
+    const gym = sessions.filter((g) => g.where === "gym").length;
+    const home = sessions.length - gym;
+    return `${group}${sessions.length}回（${[home ? `家${home}` : "", gym ? `ジム${gym}` : ""].filter(Boolean).join("・")}）`;
+  }).filter((x): x is string => x !== null);
+  if (counts.length) lines.push(`・回数：${counts.join(" ")}`);
+  for (const n of plan.notes) lines.push(`・${n}`);
+  if (plan.source === "routine") lines.push("・来週の予定は、いつもの予定で組みました。変更は /report/plan で申告できます。");
+  return lines.join("\n");
+}
+
 export function renderPlainReport(facts: ReportFacts): string {
   const lines: string[] = [];
   lines.push(`■週報（${facts.period.start}〜${facts.period.end}）`);
@@ -1247,12 +1265,7 @@ export function renderPlainReport(facts: ReportFacts): string {
   for (const g of facts.groups) lines.push(`・${g.group}：${g.sets}セット（${g.sessions}回）`);
   if (facts.missingGroups.length) lines.push(`・記録なし：${facts.missingGroups.join("、")}`);
   lines.push("");
-  lines.push("■来週の予定");
-  for (const d of facts.nextWeek.days) {
-    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}・${d.suggestedSlot}）${d.kind === "gym" ? "ジム" : "時計で"}：${d.groups.map((g) => `${g.group} ${g.targetSets}セット`).join(" / ")}`);
-  }
-  for (const n of facts.nextWeek.notes) lines.push(`・${n}`);
-  if (facts.nextWeek.source === "routine") lines.push("・来週の予定は、いつもの予定で組みました。変更は /report/plan で申告できます。");
+  lines.push(renderNextWeekPlan(facts));
   if (facts.goals.length) {
     lines.push("");
     lines.push("■目標の進み具合");
@@ -1376,7 +1389,9 @@ async function askAi(env: LlmEnv, system: string, user: string): Promise<{ text:
 /** The final text: the AI's report, or the plain one (with a note) if the AI is unavailable. */
 export async function composeReport(env: LlmEnv, facts: ReportFacts | DailyFacts): Promise<{ text: string; provider: string }> {
   try {
-    return await writeWithAi(env, facts);
+    const written = await writeWithAi(env, facts);
+    // the weekly report's plan for next week is added by code, not written by the AI
+    return facts.kind === "weekly" ? { ...written, text: `${written.text}\n\n${renderNextWeekPlan(facts)}` } : written;
   } catch (error) {
     const reason = error instanceof Error ? error.message : "error";
     const plain = facts.kind === "daily" ? renderPlainDaily(facts) : renderPlainReport(facts);
