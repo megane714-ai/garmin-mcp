@@ -1,0 +1,684 @@
+/**
+ * Training reports on the existing 15-minute cron trigger.
+ *
+ *  1. Sync: new strength workouts (exercise, reps, weight per set) are read from Garmin and kept in KV.
+ *     At most a few per tick, so the free plan's limits are respected; the first run catches up over a few ticks.
+ *  2. Weekly report (the week's summary) and daily report (a short note after the day's training): each is sent on the
+ *     weekdays and hour chosen at /report/settings. Facts are put together in code (weight-up rules, volume, records,
+ *     goal progress); the AI only writes them up, and a plain version is sent if the AI is unavailable.
+ *
+ * Pages (password-protected where they change or run something):
+ *   /report/run        sync now, preview or send the weekly / daily report
+ *   /report/goals      long-term, mid-term and short-term goals
+ *   /report/log        add a line for a session the watch did not record (gym machines etc.)
+ *   /report/exercises  mark rest-pause exercises and set rep ranges
+ */
+import { fetchActivitySets } from "./activity-sets";
+import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
+import { GarminClient } from "./garmin";
+import { isReportDue, japanTime, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
+import { recentBodyComposition, type TanitaEnv } from "./tanita";
+import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
+import {
+  buildDailyFacts,
+  buildFacts,
+  composeGoalReview,
+  composeReport,
+  loadWorkout,
+  manualId,
+  MANUAL_GROUPS,
+  mergeManualWorkout,
+  parseGymLines,
+  workoutFingerprint,
+  DEFAULT_REP_MAX,
+  DEFAULT_REP_MIN,
+  GOAL_LEVELS,
+  knownExercises,
+  loadExerciseSettings,
+  loadGoals,
+  loadWorkouts,
+  saveExerciseSettings,
+  saveGoals,
+  saveWorkout,
+  savedIds,
+  type DailyFacts,
+  type ExerciseSettings,
+  type Goal,
+  type Goals,
+  type KvLike,
+  type LlmEnv,
+  type ReportFacts,
+  type StoredExercise,
+} from "./weekly-report";
+
+export type ReportJobEnv = Env & ReportEnv & TanitaEnv & LlmEnv;
+
+type Json = Record<string, unknown>;
+type GarminApi = { get(path: string, params?: Record<string, unknown>): Promise<unknown> };
+
+const SYNC_KEY = "workouts:last-sync";
+const MANUAL_KEY = "manual:logs"; // free-text notes (the structured gym log is stored as workouts)
+const ATTEMPTS_PREFIX = "report:attempts:";
+const RUN_FAIL_KEY = "report:run-fails";
+const SYNC_EVERY_MS = 2 * 3600 * 1000;
+const SYNC_WINDOW_DAYS = 21;
+const MAX_NEW_PER_TICK = 3;
+const AUTO_REFRESH_DAYS = 3;
+const AUTO_REFRESH_MAX = 3;
+const MAX_ATTEMPTS_PER_DAY = 3;
+const HISTORY_DAYS = 56;
+
+const toSleep = summarizeSleep as unknown as (raw: unknown) => Json;
+const toHrv = summarizeHrv as unknown as (raw: unknown) => Json[];
+const toDaily = summarizeDailySummary as unknown as (raw: unknown) => Json;
+const aggSleep = aggregateSleep as unknown as (items: unknown[]) => Json;
+const trendsOf = collectTrends as unknown as (garmin: unknown, options: Json) => Promise<Json>;
+
+function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+const message = (error: unknown): string => (error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 200) : "unknown error");
+
+function garminFor(env: ReportJobEnv): GarminClient {
+  return new GarminClient(env.GARMIN_PERSONAL_API_KEY, env.OAUTH_KV);
+}
+
+// ---------------------------------------------------------------- 1. Sync workouts
+
+export interface SyncResult {
+  skipped?: boolean;
+  strengthActivities: number;
+  alreadySaved: number;
+  saved: number;
+  pending: number;
+  failed: number;
+  withoutSets: number;
+  /** Saved workouts of the last days that were read again to pick up edits made in Garmin Connect. */
+  refreshed: number;
+  /** Of those, how many came back different (new name, changed reps or weights). */
+  updated: number;
+  error?: string;
+}
+
+function activityDate(a: Json): string | null {
+  const local = typeof a.startTimeLocal === "string" ? a.startTimeLocal : null;
+  if (local && /^\d{4}-\d{2}-\d{2}/.test(local)) return local.slice(0, 10);
+  const gmt = typeof a.startTimeGMT === "string" ? a.startTimeGMT : null;
+  if (gmt && /^\d{4}-\d{2}-\d{2}/.test(gmt)) return japanTime(new Date(`${gmt.replace(" ", "T")}Z`)).date;
+  return null;
+}
+
+function isStrength(a: Json): boolean {
+  const type = a.activityType;
+  const key = typeof type === "string" ? type : type && typeof type === "object" ? String((type as Json).typeKey ?? "") : "";
+  return /strength|fitness_equipment/i.test(key);
+}
+
+/** Reads new strength workouts from Garmin into KV. Throttled to every 2 hours unless `force`. */
+export async function syncWorkouts(
+  env: ReportJobEnv,
+  now: Date,
+  options: { force?: boolean; maxNew?: number; refreshDays?: number; maxRefresh?: number } = {},
+): Promise<SyncResult> {
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  const empty: SyncResult = { strengthActivities: 0, alreadySaved: 0, saved: 0, pending: 0, failed: 0, withoutSets: 0, refreshed: 0, updated: 0 };
+  if (!options.force) {
+    const last = Number((await kv.get(SYNC_KEY)) ?? "0");
+    if (now.getTime() - last < SYNC_EVERY_MS) return { ...empty, skipped: true };
+  }
+  const garmin = garminFor(env);
+  const today = japanTime(now).date;
+  const raw = await (garmin as unknown as GarminApi).get("/activitylist-service/activities/search/activities", {
+    start: 0,
+    limit: 60,
+    startDate: addDays(today, -SYNC_WINDOW_DAYS),
+    endDate: today,
+  });
+  const strength = (Array.isArray(raw) ? (raw as Json[]) : []).filter(isStrength);
+  const have = await savedIds(kv);
+  const todo = strength.filter((a) => !have.has(String(a.activityId)));
+  const result: SyncResult = { ...empty, strengthActivities: strength.length, alreadySaved: strength.length - todo.length };
+
+  const limit = options.maxNew ?? MAX_NEW_PER_TICK;
+  for (const activity of todo.slice(0, limit)) {
+    const id = String(activity.activityId);
+    const date = activityDate(activity);
+    if (!date) {
+      result.failed += 1;
+      continue;
+    }
+    try {
+      const sets = await fetchActivitySets(garmin, id);
+      const exercises = Array.isArray(sets.exercises) ? (sets.exercises as StoredExercise[]) : [];
+      if (!exercises.length) result.withoutSets += 1;
+      await saveWorkout(kv, { activityId: id, date, name: String(activity.activityName ?? "筋トレ"), exercises, source: "garmin" });
+      result.saved += 1;
+    } catch {
+      result.failed += 1;
+      if (result.failed >= 2) break; // something is wrong: try again at the next tick
+    }
+  }
+  result.pending = Math.max(0, todo.length - result.saved);
+
+  // Read the recent, already saved workouts again: edits made in Garmin Connect afterwards (names, reps, weights) replace the old copy.
+  // Only when nothing new is waiting, and never replace a copy that had sets with an empty answer.
+  if (result.pending === 0 && result.failed === 0) {
+    const refreshFrom = addDays(today, -(options.refreshDays ?? AUTO_REFRESH_DAYS));
+    const again = strength
+      .filter((a) => have.has(String(a.activityId)) && (activityDate(a) ?? "") >= refreshFrom)
+      .slice(0, options.maxRefresh ?? AUTO_REFRESH_MAX);
+    for (const activity of again) {
+      const id = String(activity.activityId);
+      const date = activityDate(activity);
+      const old = await loadWorkout(kv, id);
+      if (!date || !old) continue;
+      try {
+        const sets = await fetchActivitySets(garmin, id);
+        const exercises = Array.isArray(sets.exercises) ? (sets.exercises as StoredExercise[]) : [];
+        result.refreshed += 1;
+        if (!exercises.length && old.exercises.length) continue;
+        const next = { activityId: id, date, name: String(activity.activityName ?? old.name), exercises, source: "garmin" as const };
+        if (workoutFingerprint(next) !== workoutFingerprint(old)) {
+          await saveWorkout(kv, next);
+          result.updated += 1;
+        }
+      } catch {
+        break; // try again at the next sync
+      }
+    }
+    await kv.put(SYNC_KEY, String(now.getTime()));
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------- 2. The reports
+
+interface ManualLog {
+  date: string;
+  text: string;
+}
+
+async function loadManualLogs(kv: KvLike, since: string, until = "9999-12-31"): Promise<string[]> {
+  try {
+    const logs = JSON.parse((await kv.get(MANUAL_KEY)) ?? "[]") as ManualLog[];
+    return (Array.isArray(logs) ? logs : []).filter((l) => l.date >= since && l.date <= until).map((l) => `${l.date} ${l.text}`);
+  } catch {
+    return [];
+  }
+}
+
+async function addManualLog(kv: KvLike, entry: ManualLog): Promise<void> {
+  let logs: ManualLog[] = [];
+  try {
+    const parsed = JSON.parse((await kv.get(MANUAL_KEY)) ?? "[]") as ManualLog[];
+    logs = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    logs = [];
+  }
+  logs.push(entry);
+  await kv.put(MANUAL_KEY, JSON.stringify(logs.slice(-300)));
+}
+
+/** Keeps the JSON passed to the AI small. */
+function compact(value: unknown, maxChars: number): unknown {
+  const text = JSON.stringify(value);
+  if (text.length <= maxChars) return value;
+  return { note: "データが大きいため省略しました", keys: value && typeof value === "object" ? Object.keys(value as Json) : [] };
+}
+
+async function collectRecovery(env: ReportJobEnv, today: string): Promise<Json | null> {
+  const garmin = garminFor(env) as unknown as GarminApi & { getAccessToken(): Promise<string> };
+  const from = addDays(today, -7);
+  const to = addDays(today, -1);
+  try {
+    await garmin.getAccessToken();
+  } catch {
+    return null;
+  }
+  const [sleep, hrv, trends] = await Promise.allSettled([
+    garmin.get("/sleep-service/sleep/dailySleepSummariesByDate", { startDate: from, endDate: to }),
+    garmin.get(`/hrv-service/hrv/daily/${from}/${to}`),
+    trendsOf(garmin, { startDate: from, endDate: to, period: "week", metrics: DEFAULT_TREND_METRICS }),
+  ]);
+  const recovery: Json = {};
+  if (sleep.status === "fulfilled") recovery.sleepWeek = aggSleep((Array.isArray(sleep.value) ? sleep.value : []).map(toSleep));
+  if (hrv.status === "fulfilled") recovery.hrvDays = toHrv(hrv.value).slice(-7);
+  if (trends.status === "fulfilled") recovery.trends = compact(trends.value, 4000);
+  return Object.keys(recovery).length ? (compact(recovery, 7000) as Json) : null;
+}
+
+/** Last night's sleep, HRV and today's Body Battery: the short version for the daily report. */
+async function collectDailyRecovery(env: ReportJobEnv, today: string): Promise<Json | null> {
+  const garmin = garminFor(env) as unknown as GarminApi & { getAccessToken(): Promise<string> };
+  try {
+    await garmin.getAccessToken();
+  } catch {
+    return null;
+  }
+  const [sleep, hrv, daily] = await Promise.allSettled([
+    garmin.get("/sleep-service/sleep/dailySleep", { date: today }),
+    garmin.get(`/hrv-service/hrv/daily/${today}/${today}`),
+    garmin.get("/usersummary-service/usersummary/daily", { calendarDate: today }),
+  ]);
+  const recovery: Json = {};
+  if (sleep.status === "fulfilled" && sleep.value) recovery.sleep = toSleep(sleep.value);
+  if (hrv.status === "fulfilled") recovery.hrv = toHrv(hrv.value)[0];
+  if (daily.status === "fulfilled" && daily.value) recovery.today = toDaily(daily.value);
+  return Object.keys(recovery).length ? (compact(recovery, 5000) as Json) : null;
+}
+
+async function collectBody(env: ReportJobEnv): Promise<Json | null> {
+  try {
+    const summary = (await recentBodyComposition(env.OAUTH_KV as unknown as KvLike, env, 14)) as { days?: Json[] };
+    const days = (summary.days ?? []).filter((d) => typeof d.weightKg === "number");
+    if (!days.length) return null;
+    const avg = (rows: Json[], field: string): number | null => {
+      const values = rows.map((r) => r[field]).filter((v): v is number => typeof v === "number");
+      return values.length ? Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 100) / 100 : null;
+    };
+    const latest = days[days.length - 1]!;
+    const lastDate = String(latest.date);
+    const thisWeek = days.filter((d) => String(d.date) > addDays(lastDate, -7));
+    const before = days.filter((d) => String(d.date) <= addDays(lastDate, -7));
+    const weight = latest.weightKg as number;
+    const fat = typeof latest.bodyFatPercent === "number" ? latest.bodyFatPercent : null;
+    const diff = (a: number | null, b: number | null): number | null => (a !== null && b !== null ? Math.round((a - b) * 100) / 100 : null);
+    return {
+      latest: {
+        date: lastDate,
+        weightKg: weight,
+        bodyFatPercent: fat,
+        fatMassKg: fat === null ? null : Math.round(weight * fat) / 100,
+        leanMassKgCalculated: fat === null ? null : Math.round(weight * (100 - fat)) / 100,
+      },
+      weekAverage: { weightKg: avg(thisWeek, "weightKg"), bodyFatPercent: avg(thisWeek, "bodyFatPercent"), days: thisWeek.length },
+      weekBeforeAverage: { weightKg: avg(before, "weightKg"), bodyFatPercent: avg(before, "bodyFatPercent"), days: before.length },
+      weightChangeKg: diff(avg(thisWeek, "weightKg"), avg(before, "weightKg")),
+      bodyFatChangePoints: diff(avg(thisWeek, "bodyFatPercent"), avg(before, "bodyFatPercent")),
+      note: "筋肉量などは取得できません。leanMassKgCalculated は 体重×(100−体脂肪率) の計算値で、筋肉・骨・水分を含みます。",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The weekly report's facts: the last 7 days, with the earlier weeks as history. */
+export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportFacts> {
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  const today = japanTime(now).date;
+  const start = addDays(today, -6);
+  const all = await loadWorkouts(kv, addDays(start, -HISTORY_DAYS));
+  const workouts = all.filter((w) => w.date >= start && w.date <= today);
+  const history = all.filter((w) => w.date < start);
+  const [recovery, body] = await Promise.all([collectRecovery(env, today), collectBody(env)]);
+  return buildFacts({
+    periodStart: start,
+    periodEnd: today,
+    workouts,
+    history,
+    settings: await loadExerciseSettings(kv),
+    recovery,
+    body,
+    manualLogs: await loadManualLogs(kv, start),
+    goals: await loadGoals(kv),
+  });
+}
+
+/** The daily report's facts. Sent from 12:00 on it covers today; before that, yesterday. */
+export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<DailyFacts> {
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  const jst = japanTime(now);
+  const date = jst.hour >= 12 ? jst.date : addDays(jst.date, -1);
+  const weekday = new Date(`${date}T00:00:00Z`).getUTCDay(); // 0 = Sunday
+  const weekStart = addDays(date, -((weekday + 6) % 7)); // Monday
+  const all = await loadWorkouts(kv, addDays(weekStart, -7 - HISTORY_DAYS));
+  const [recovery, body] = await Promise.all([collectDailyRecovery(env, jst.date), collectBody(env)]);
+  return buildDailyFacts({
+    date,
+    weekStart,
+    today: all.filter((w) => w.date === date),
+    weekSoFar: all.filter((w) => w.date >= weekStart && w.date <= date),
+    previousWeek: all.filter((w) => w.date >= addDays(weekStart, -7) && w.date < weekStart),
+    history: all.filter((w) => w.date < date),
+    settings: await loadExerciseSettings(kv),
+    recovery,
+    body,
+    manualLogs: await loadManualLogs(kv, date, date),
+    goals: await loadGoals(kv),
+  });
+}
+
+export interface JobResult {
+  outcome: "not_due" | "done";
+  sync?: SyncResult | { error: string };
+  reports: { kind: ReportKind; outcome: "sent" | "send_failed" | "too_many_attempts" | "error"; provider?: string; telegramStatus?: number }[];
+}
+
+async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<JobResult["reports"][number] | null> {
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  if (!(await isReportDue(kv, now, kind))) return null;
+  const key = `${ATTEMPTS_PREFIX}${kind}:${japanTime(now).date}`;
+  const attempts = Number((await kv.get(key)) ?? "0");
+  if (attempts >= MAX_ATTEMPTS_PER_DAY) return { kind, outcome: "too_many_attempts" };
+  await kv.put(key, String(attempts + 1), { expirationTtl: 2 * 86400 });
+  try {
+    const facts = kind === "daily" ? await gatherDailyFacts(env, now) : await gatherFacts(env, now);
+    const { text, provider } = await composeReport(env, facts);
+    const sent = await sendTelegram(env, text);
+    if (sent.ok) await markReportSent(kv, now, kind);
+    return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, telegramStatus: sent.status || undefined };
+  } catch {
+    return { kind, outcome: "error" };
+  }
+}
+
+/** One cron tick: sync new workouts, then send the daily and the weekly report if they are due. */
+export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobResult> {
+  let sync: JobResult["sync"];
+  try {
+    sync = await syncWorkouts(env, now);
+  } catch (error) {
+    sync = { error: message(error) };
+  }
+  const reports: JobResult["reports"] = [];
+  for (const kind of ["daily", "weekly"] as const) {
+    const r = await runOne(env, now, kind);
+    if (r) reports.push(r);
+  }
+  return { outcome: reports.length ? "done" : "not_due", sync, reports };
+}
+
+/** One log line per tick that did something: outcomes only, never health data. */
+export function logReportJob(result: JobResult): void {
+  const sync = result.sync as Partial<SyncResult> & { error?: string };
+  const syncDid = Boolean(sync && !sync.skipped && ((sync.saved ?? 0) > 0 || (sync.updated ?? 0) > 0 || (sync.failed ?? 0) > 0 || sync.error));
+  if (result.outcome === "not_due" && !syncDid) return;
+  const entry: Record<string, unknown> = { event: "training_report", outcome: result.outcome };
+  if (syncDid) entry.sync = { saved: sync.saved, updated: sync.updated, pending: sync.pending, failed: sync.failed, error: sync.error };
+  if (result.reports.length) entry.reports = result.reports;
+  console.log(entry);
+}
+
+// ---------------------------------------------------------------- Pages
+
+const escapeHtml = (text: string): string =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+async function sameText(a: string, b: string): Promise<boolean> {
+  const hash = async (text: string): Promise<Uint8Array> => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  const [x, y] = await Promise.all([hash(a), hash(b)]);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
+  return diff === 0;
+}
+
+const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
+
+function page(title: string, body: string, status = 200): Response {
+  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:1rem;line-height:1.6}input,textarea,button{font-size:16px;padding:.6rem;width:100%;box-sizing:border-box;margin:.3rem 0}pre{white-space:pre-wrap;background:#f2f2f2;color:#111;padding:.7rem;border-radius:6px;font-size:14px}td,th{padding:.3rem;border-bottom:1px solid #ccc;text-align:left;font-size:14px}input.n{width:4rem;padding:.3rem}input.k{width:1.4rem;height:1.4rem;margin:0}fieldset{margin:1rem 0;border:1px solid #bbb;border-radius:8px}legend{font-weight:bold}</style></head><body>${NAV}<h1>${escapeHtml(title)}</h1>${body}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    },
+  });
+}
+
+const note = (text: string): string => (text ? `<p><strong>${escapeHtml(text)}</strong></p>` : "");
+const PASSWORD_FIELD = `<label>管理パスワード<input type="password" name="password" autocomplete="current-password" required></label>`;
+
+function runPage(output = "", text = ""): Response {
+  return page(
+    "レポートの実行",
+    `${note(text)}${output}
+<form method="post" action="/report/run">
+${PASSWORD_FIELD}
+<button name="action" value="sync">筋トレを今すぐ同期する</button>
+<button name="action" value="resync">直近14日を読み直す（Garmin Connectで編集した後に）</button>
+<h2>週報</h2>
+<button name="action" value="weekly_preview">試し作成（この画面に表示。Telegramには送らない）</button>
+<button name="action" value="weekly_send">今すぐTelegramに送る</button>
+<h2>目標の確認</h2>
+<button name="action" value="goals_preview">試し作成（この画面に表示）</button>
+<button name="action" value="goals_send">今すぐTelegramに送る</button>
+<h2>日報</h2>
+<button name="action" value="daily_preview">試し作成（この画面に表示）</button>
+<button name="action" value="daily_send">今すぐTelegramに送る</button>
+</form>
+<p style="font-size:14px">同期は、毎日自動でも行われます（2時間おき）。初回は、過去21日分を取り込むため、数回に分かれます。</p>`,
+  );
+}
+
+function logPage(today: string, text = ""): Response {
+  const options = MANUAL_GROUPS.map((g) => `<option value="${escapeHtml(g)}">${escapeHtml(g)}</option>`).join("");
+  return page(
+    "ジム記録の追加",
+    `${note(text)}<p>時計に記録していない筋トレ（ジムのマシンなど）を、種目ごとに1行で入力します。部位別の量・不足部位の判定・重量アップの提案に使われます。</p>
+<pre>レッグプレス 100kg×12,12,10
+ラットプルダウン 45kg 3x10
+懸垂 8,6,5</pre>
+<form method="post" action="/report/log">
+<input type="hidden" name="mode" value="gym">
+<label>日付<input name="date" value="${escapeHtml(today)}" required></label>
+<label>部位<select name="group" style="font-size:16px;padding:.6rem;width:100%">${options}</select></label>
+<label>種目と重量・回数（1行に1種目）<textarea name="text" rows="5" required></textarea></label>
+${PASSWORD_FIELD}
+<button type="submit">追加する</button>
+</form>
+<h2>ひとことメモ</h2>
+<p style="font-size:14px">数字にならない出来事（体調・痛みなど）は、メモとして残せます。</p>
+<form method="post" action="/report/log">
+<input type="hidden" name="mode" value="note">
+<label>日付<input name="date" value="${escapeHtml(today)}" required></label>
+<label>メモ<textarea name="text" rows="3" required></textarea></label>
+${PASSWORD_FIELD}
+<button type="submit">メモを追加する</button>
+</form>`,
+  );
+}
+
+async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Response> {
+  const names = await knownExercises(kv, addDays(today, -HISTORY_DAYS));
+  const settings = await loadExerciseSettings(kv);
+  if (!names.length) return page("種目の設定", `${note(text)}<p>まだ種目が記録されていません。先に「実行」ページで、筋トレを同期してください。</p>`);
+  const rows = names
+    .map((name, i) => {
+      const s = settings[name] ?? {};
+      return `<tr><td>${escapeHtml(name)}<input type="hidden" name="name_${i}" value="${escapeHtml(name)}"></td>
+<td><input class="k" type="checkbox" name="rp_${i}" value="1"${s.style === "restpause" ? " checked" : ""}></td>
+<td><input class="n" type="number" name="min_${i}" min="1" max="50" value="${s.repMin ?? DEFAULT_REP_MIN}"></td>
+<td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? DEFAULT_REP_MAX}"></td></tr>`;
+    })
+    .join("");
+  return page(
+    "種目の設定",
+    `${note(text)}<p>レストポーズを使う種目にチェックを入れます（チェックした種目は、重量アップを提案しません）。回数の範囲は、重量アップの判断に使います。</p>
+<form method="post" action="/report/exercises">
+<div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th></tr>${rows}</table></div>
+<input type="hidden" name="count" value="${names.length}">
+${PASSWORD_FIELD}
+<button type="submit">保存する</button>
+</form>`,
+  );
+}
+
+async function goalsPage(kv: KvLike, today: string, text = ""): Promise<Response> {
+  const goals = await loadGoals(kv);
+  const sections = GOAL_LEVELS.map(({ key, label, hint }) => {
+    const g = goals[key] ?? ({} as Partial<Goal>);
+    const v = (x: unknown): string => (x === null || x === undefined ? "" : escapeHtml(String(x)));
+    return `<fieldset><legend>${escapeHtml(label)}</legend>
+<p style="font-size:13px;margin:.2rem 0">${escapeHtml(hint)}</p>
+<label>目標のタイトル<input name="${key}_title" value="${v(g.title)}" maxlength="80"></label>
+<label>くわしい内容・計画<textarea name="${key}_details" rows="3" maxlength="600">${v(g.details)}</textarea></label>
+<label>開始日（例 ${escapeHtml(today)}）<input name="${key}_start" value="${v(g.startDate)}" placeholder="YYYY-MM-DD"></label>
+<label>終了日<input name="${key}_end" value="${v(g.endDate)}" placeholder="YYYY-MM-DD"></label>
+<label>目標体重（kg・任意）<input name="${key}_weight" inputmode="decimal" value="${v(g.targetWeightKg)}"></label>
+<label>目標体脂肪率（%・任意）<input name="${key}_fat" inputmode="decimal" value="${v(g.targetBodyFatPercent)}"></label>
+<label>週あたりの筋トレ回数（任意）<input name="${key}_sessions" inputmode="numeric" value="${v(g.sessionsPerWeek)}"></label>
+</fieldset>`;
+  }).join("");
+  return page(
+    "目標の設定",
+    `${note(text)}<p>長期・中期・短期の目標を、必要なものだけ入力します（タイトルを空にすると、その目標は削除されます）。週報で、期間の経過・必要なペース・節目の評価に使います。</p>
+<form method="post" action="/report/goals">
+${sections}
+${PASSWORD_FIELD}
+<button type="submit">保存する</button>
+</form>`,
+  );
+}
+
+const numberOrNull = (value: FormDataEntryValue | null, min: number, max: number): number | null => {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const n = Number(text);
+  return Number.isFinite(n) && n >= min && n <= max ? n : null;
+};
+
+/** Reads the goals form. Returns an error text when a goal has a title but unusable dates. */
+function readGoals(form: FormData): { goals: Goals; error?: string } {
+  const goals: Goals = {};
+  for (const { key, label } of GOAL_LEVELS) {
+    const title = String(form.get(`${key}_title`) ?? "").trim();
+    if (!title) continue;
+    const startDate = String(form.get(`${key}_start`) ?? "").trim();
+    const endDate = String(form.get(`${key}_end`) ?? "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate) {
+      return { goals, error: `${label}：開始日と終了日を、2026-12-07 の形で入力してください（終了日は開始日より後）。` };
+    }
+    goals[key] = {
+      title: title.slice(0, 80),
+      details: String(form.get(`${key}_details`) ?? "").trim().slice(0, 600),
+      startDate,
+      endDate,
+      targetWeightKg: numberOrNull(form.get(`${key}_weight`), 30, 200),
+      targetBodyFatPercent: numberOrNull(form.get(`${key}_fat`), 3, 60),
+      sessionsPerWeek: numberOrNull(form.get(`${key}_sessions`), 1, 14),
+    };
+  }
+  return { goals };
+}
+
+/**
+ * Handles /report/run, /report/log, /report/exercises and /report/goals. Returns null for other paths.
+ * Anything that changes or runs something needs the admin password (locked for 15 minutes after 5 wrong ones).
+ */
+export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
+  const path = new URL(request.url).pathname;
+  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals"].includes(path)) return null;
+  if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
+  const kv = kvBinding;
+  const now = new Date();
+  const today = japanTime(now).date;
+  const show = (text = ""): Promise<Response> | Response =>
+    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : exercisesPage(kv, today, text);
+
+  if (request.method === "GET") return show();
+  if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+
+  const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
+  if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
+  const form = await request.formData();
+  if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
+    await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
+    return show("パスワードが違います。");
+  }
+  await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
+
+  if (path === "/report/log") {
+    const date = String(form.get("date") ?? "").trim();
+    const text = String(form.get("text") ?? "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !text || text.length > 1000) return logPage(today, "日付は 2026-12-07 の形で、内容は1000文字以内で入力してください。");
+    if (String(form.get("mode") ?? "gym") === "note") {
+      await addManualLog(kv, { date, text });
+      return logPage(today, "メモを追加しました。次のレポートに含まれます。");
+    }
+    const group = String(form.get("group") ?? "");
+    if (!MANUAL_GROUPS.includes(group)) return logPage(today, "部位を選んでください。");
+    const parsed = parseGymLines(text);
+    if (parsed.errors.length) return logPage(today, `読み取れない行があります（何も保存していません）：${parsed.errors.join(" / ")}`);
+    if (!parsed.exercises.length) return logPage(today, "種目が見つかりませんでした。");
+    const merged = mergeManualWorkout(await loadWorkout(kv, manualId(date, group)), date, group, parsed.exercises);
+    await saveWorkout(kv, merged);
+    const sets = parsed.exercises.reduce((n, e) => n + e.sets.length, 0);
+    return logPage(today, `${date} ${group}：${parsed.exercises.length}種目・${sets}セットを追加しました。次のレポートに含まれます。`);
+  }
+
+  if (path === "/report/goals") {
+    const { goals, error } = readGoals(form);
+    if (error) return goalsPage(kv, today, error);
+    await saveGoals(kv, goals);
+    return goalsPage(kv, today, "保存しました。");
+  }
+
+  if (path === "/report/exercises") {
+    const count = Math.min(200, Number(form.get("count") ?? "0") || 0);
+    const next: ExerciseSettings = {};
+    for (let i = 0; i < count; i++) {
+      const name = String(form.get(`name_${i}`) ?? "");
+      if (!name) continue;
+      const min = Number(form.get(`min_${i}`));
+      const max = Number(form.get(`max_${i}`));
+      const setting: ExerciseSettings[string] = {};
+      if (form.get(`rp_${i}`) === "1") setting.style = "restpause";
+      if (Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 50 && min < max && (min !== DEFAULT_REP_MIN || max !== DEFAULT_REP_MAX)) {
+        setting.repMin = min;
+        setting.repMax = max;
+      }
+      if (Object.keys(setting).length) next[name] = setting;
+    }
+    await saveExerciseSettings(kv, next);
+    return exercisesPage(kv, today, "保存しました。");
+  }
+
+  // /report/run
+  const action = String(form.get("action") ?? "");
+  try {
+    if (action === "sync" || action === "resync") {
+      const r = await syncWorkouts(env, now, action === "resync" ? { force: true, maxNew: 6, refreshDays: 14, maxRefresh: 6 } : { force: true, maxNew: 6 });
+      const lines = [
+        `筋トレのアクティビティ：${r.strengthActivities}件（保存済み ${r.alreadySaved}件）`,
+        `今回の取り込み：${r.saved}件 / 失敗 ${r.failed}件 / セット情報なし ${r.withoutSets}件`,
+        `読み直し：${r.refreshed}件 / 内容が変わっていた分 ${r.updated}件`,
+        r.pending > 0 ? `まだ取り込めていない分：${r.pending}件（もう一度押すか、自動の同期を待ってください）` : "取り込みは完了しています。",
+      ];
+      return runPage(`<pre>${escapeHtml(lines.join("\n"))}</pre>`);
+    }
+    const goalsMatch = /^goals_(preview|send)$/.exec(action);
+    if (goalsMatch) {
+      const { text, provider } = await composeGoalReview(env, await gatherFacts(env, now));
+      let status = `目標の確認を作成：${provider === "none" ? "AIなしの簡易版" : provider}`;
+      if (goalsMatch[1] === "send") {
+        const sent = await sendTelegram(env, text);
+        status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
+      }
+      return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
+    }
+    const match = /^(weekly|daily)_(preview|send)$/.exec(action);
+    if (match) {
+      const kind = match[1] as ReportKind;
+      const facts = kind === "daily" ? await gatherDailyFacts(env, now) : await gatherFacts(env, now);
+      const { text, provider } = await composeReport(env, facts);
+      let status = `${kind === "daily" ? "日報" : "週報"}を作成：${provider === "none" ? "AIなしの簡易版" : provider}`;
+      if (match[2] === "send") {
+        const sent = await sendTelegram(env, text);
+        status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
+      }
+      return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
+    }
+  } catch (error) {
+    return runPage("", `失敗しました：${message(error)}`);
+  }
+  return runPage("", "操作が分かりませんでした。");
+}
+
+// ---- END OF report-job.ts ----
