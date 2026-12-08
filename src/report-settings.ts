@@ -1,14 +1,18 @@
 /**
- * Weekly training report: when to send it.
+ * Training reports: when to send them.
  *
- * /report/settings is a small page with a checkbox for each weekday, the hour to send (Japan time),
- * an on/off switch and a "send a test message" button. Changing anything needs the admin password.
- * The schedule is kept in KV; the cron job calls isReportDue() every few minutes and sends the
- * report when it is due, once per day.
+ * Two reports, each with its own schedule: the weekly report (the week's summary) and the daily
+ * report (a short note after the day's training). /report/settings has a checkbox for each weekday,
+ * the hour to send (Japan time) and an on/off switch for each, plus a "send a test message" button.
+ * Changing anything needs the admin password. The schedules are kept in KV; the cron job calls
+ * isReportDue() every few minutes and sends each report when it is due, once per day.
  */
 
-const SCHEDULE_KEY = "report:schedule";
-const LAST_SENT_KEY = "report:last-sent";
+export type ReportKind = "weekly" | "daily";
+const KEYS: Record<ReportKind, { schedule: string; lastSent: string }> = {
+  weekly: { schedule: "report:schedule", lastSent: "report:last-sent" },
+  daily: { schedule: "report:daily-schedule", lastSent: "report:daily-last-sent" },
+};
 const FAIL_KEY = "report:settings-fails";
 const MAX_FAILS = 5;
 const LOCK_SECONDS = 900;
@@ -33,26 +37,30 @@ export interface Schedule {
   hour: number;
 }
 
-export const DEFAULT_SCHEDULE: Schedule = { enabled: true, days: [0], hour: 21 };
+export const DEFAULT_SCHEDULES: Record<ReportKind, Schedule> = {
+  weekly: { enabled: true, days: [0], hour: 21 },
+  daily: { enabled: false, days: [], hour: 21 },
+};
 
 // ---------------------------------------------------------------- Schedule
 
-export function normalizeSchedule(value: unknown): Schedule {
+export function normalizeSchedule(value: unknown, kind: ReportKind = "weekly"): Schedule {
+  const base = DEFAULT_SCHEDULES[kind];
   const raw = (value ?? {}) as Partial<Schedule>;
   const days = Array.isArray(raw.days)
     ? [...new Set(raw.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
-    : DEFAULT_SCHEDULE.days;
-  const hour = Number.isInteger(raw.hour) && (raw.hour as number) >= 0 && (raw.hour as number) <= 23 ? (raw.hour as number) : DEFAULT_SCHEDULE.hour;
-  return { enabled: raw.enabled === undefined ? DEFAULT_SCHEDULE.enabled : Boolean(raw.enabled), days, hour };
+    : base.days;
+  const hour = Number.isInteger(raw.hour) && (raw.hour as number) >= 0 && (raw.hour as number) <= 23 ? (raw.hour as number) : base.hour;
+  return { enabled: raw.enabled === undefined ? base.enabled : Boolean(raw.enabled), days, hour };
 }
 
-export async function loadSchedule(kv: KvLike): Promise<Schedule> {
-  const stored = await kv.get(SCHEDULE_KEY);
-  if (!stored) return { ...DEFAULT_SCHEDULE };
+export async function loadSchedule(kv: KvLike, kind: ReportKind = "weekly"): Promise<Schedule> {
+  const stored = await kv.get(KEYS[kind].schedule);
+  if (!stored) return { ...DEFAULT_SCHEDULES[kind], days: [...DEFAULT_SCHEDULES[kind].days] };
   try {
-    return normalizeSchedule(JSON.parse(stored));
+    return normalizeSchedule(JSON.parse(stored), kind);
   } catch {
-    return { ...DEFAULT_SCHEDULE };
+    return { ...DEFAULT_SCHEDULES[kind], days: [...DEFAULT_SCHEDULES[kind].days] };
   }
 }
 
@@ -69,17 +77,17 @@ export function japanTime(now: Date): { date: string; weekday: number; hour: num
 }
 
 /** True when a report should be sent now: a chosen weekday, at or after the chosen hour, not yet sent today. */
-export async function isReportDue(kv: KvLike, now = new Date()): Promise<boolean> {
-  const schedule = await loadSchedule(kv);
+export async function isReportDue(kv: KvLike, now = new Date(), kind: ReportKind = "weekly"): Promise<boolean> {
+  const schedule = await loadSchedule(kv, kind);
   if (!schedule.enabled || !schedule.days.length) return false;
   const jst = japanTime(now);
   if (!schedule.days.includes(jst.weekday) || jst.hour < schedule.hour) return false;
-  return (await kv.get(LAST_SENT_KEY)) !== jst.date;
+  return (await kv.get(KEYS[kind].lastSent)) !== jst.date;
 }
 
 /** Call after a report was sent, so the next cron tick does not send it again. */
-export async function markReportSent(kv: KvLike, now = new Date()): Promise<void> {
-  await kv.put(LAST_SENT_KEY, japanTime(now).date, { expirationTtl: 3 * 86400 });
+export async function markReportSent(kv: KvLike, now = new Date(), kind: ReportKind = "weekly"): Promise<void> {
+  await kv.put(KEYS[kind].lastSent, japanTime(now).date, { expirationTtl: 3 * 86400 });
 }
 
 export function describeSchedule(schedule: Schedule): string {
@@ -139,26 +147,50 @@ function page(body: string, status = 200): Response {
   });
 }
 
-function settingsForm(schedule: Schedule, message = ""): Response {
+const LABELS: Record<ReportKind, { title: string; prefix: string }> = {
+  weekly: { title: "週報（1週間のまとめ）", prefix: "w" },
+  daily: { title: "日報（その日の簡易版）", prefix: "d" },
+};
+
+function scheduleSection(kind: ReportKind, schedule: Schedule): string {
+  const { title, prefix } = LABELS[kind];
   const days = DAY_NAMES.map(
-    (name, index) => `<label class="c"><input type="checkbox" name="day" value="${index}"${schedule.days.includes(index) ? " checked" : ""}><span>${name}曜日</span></label>`,
+    (name, index) => `<label class="c"><input type="checkbox" name="${prefix}_day" value="${index}"${schedule.days.includes(index) ? " checked" : ""}><span>${name}曜日</span></label>`,
   ).join("");
   const hours = Array.from({ length: 24 }, (_, h) => `<option value="${h}"${h === schedule.hour ? " selected" : ""}>${h}時</option>`).join("");
-  return page(`<h1>週次レポートの設定</h1>
-${message ? `<p><strong>${escapeHtml(message)}</strong></p>` : ""}
-<p>現在の設定：<strong>${escapeHtml(describeSchedule(schedule))}</strong>（日本時間）</p>
-<form method="post" action="/report/settings">
-<h2>送る曜日</h2>
+  return `<h2>${title}</h2>
+<p>現在の設定：<strong>${escapeHtml(describeSchedule(schedule))}</strong></p>
+<label class="c"><input type="checkbox" name="${prefix}_enabled" value="1"${schedule.enabled ? " checked" : ""}><span>有効にする</span></label>
 ${days}
-<h2>送る時刻</h2>
-<select name="hour">${hours}</select>
-<p style="font-size:14px">この時刻以降の最初の確認（15分ごと）で、その日に1回だけ送ります。</p>
-<label class="c"><input type="checkbox" name="enabled" value="1"${schedule.enabled ? " checked" : ""}><span>レポートを有効にする</span></label>
+<label>送る時刻（日本時間）<select name="${prefix}_hour">${hours}</select></label>`;
+}
+
+function settingsForm(weekly: Schedule, daily: Schedule, message = ""): Response {
+  return page(`<h1>レポートの設定</h1>
+${message ? `<p><strong>${escapeHtml(message)}</strong></p>` : ""}
+<p style="font-size:14px">どちらか片方だけでも、両方でも使えます。指定した時刻以降の最初の確認（15分ごと）で、その日に1回だけ送ります。日報は、夕方（12時以降）に送ると「その日」、朝に送ると「前日」の筋トレをまとめます。</p>
+<form method="post" action="/report/settings">
+${scheduleSection("weekly", weekly)}
+${scheduleSection("daily", daily)}
 <h2>管理パスワード</h2>
 <input type="password" name="password" autocomplete="current-password" required>
 <button type="submit" name="action" value="save">保存する</button>
+<button type="submit" name="action" value="daily_everyday">日報を毎日（21時）に設定する</button>
 <button type="submit" name="action" value="test">テスト送信（Telegramに1通送る）</button>
-</form>`);
+</form>
+<p style="font-size:14px"><a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/exercises">種目の設定</a></p>`);
+}
+
+function readSchedule(form: FormData, kind: ReportKind): Schedule {
+  const { prefix } = LABELS[kind];
+  return normalizeSchedule(
+    {
+      enabled: form.get(`${prefix}_enabled`) === "1",
+      days: form.getAll(`${prefix}_day`).map((d) => Number(d)),
+      hour: Number(form.get(`${prefix}_hour`)),
+    },
+    kind,
+  );
 }
 
 /**
@@ -169,8 +201,9 @@ export async function handleReportSettings(request: Request, env: ReportEnv, kv:
   const url = new URL(request.url);
   if (url.pathname !== "/report/settings") return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("<h1>未設定</h1><p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
-  const schedule = await loadSchedule(kv);
-  if (request.method === "GET") return settingsForm(schedule);
+  const weekly = await loadSchedule(kv, "weekly");
+  const daily = await loadSchedule(kv, "daily");
+  if (request.method === "GET") return settingsForm(weekly, daily);
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
 
   const fails = Number((await kv.get(FAIL_KEY)) ?? "0");
@@ -179,25 +212,24 @@ export async function handleReportSettings(request: Request, env: ReportEnv, kv:
   const form = await request.formData();
   if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
     await kv.put(FAIL_KEY, String(fails + 1), { expirationTtl: LOCK_SECONDS });
-    return settingsForm(schedule, "パスワードが違います。");
+    return settingsForm(weekly, daily, "パスワードが違います。");
   }
   await kv.put(FAIL_KEY, "0", { expirationTtl: 60 });
 
   const action = String(form.get("action") ?? "save");
-  const wanted = normalizeSchedule({
-    enabled: form.get("enabled") === "1",
-    days: form.getAll("day").map((d) => Number(d)),
-    hour: Number(form.get("hour")),
-  });
+  const nextWeekly = readSchedule(form, "weekly");
+  let nextDaily = readSchedule(form, "daily");
 
   if (action === "test") {
-    const result = await sendTelegram(env, `テスト送信です。\n週次レポートの設定：${describeSchedule(wanted)}（日本時間）`);
-    return settingsForm(schedule, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
+    const result = await sendTelegram(env, `テスト送信です。\n週報：${describeSchedule(nextWeekly)}\n日報：${describeSchedule(nextDaily)}（日本時間）`);
+    return settingsForm(weekly, daily, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
   }
+  if (action === "daily_everyday") nextDaily = { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], hour: 21 };
 
-  await kv.put(SCHEDULE_KEY, JSON.stringify(wanted));
-  const note = wanted.enabled && !wanted.days.length ? "保存しました。ただし、曜日が1つも選ばれていないため、送られません。" : "保存しました。";
-  return settingsForm(wanted, note);
+  await kv.put(KEYS.weekly.schedule, JSON.stringify(nextWeekly));
+  await kv.put(KEYS.daily.schedule, JSON.stringify(nextDaily));
+  const empty = [nextWeekly, nextDaily].some((x) => x.enabled && !x.days.length);
+  return settingsForm(nextWeekly, nextDaily, empty ? "保存しました。ただし、曜日が1つも選ばれていないレポートは、送られません。" : "保存しました。");
 }
 
 // ---- END OF report-settings.ts ----
