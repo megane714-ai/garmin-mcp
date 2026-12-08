@@ -58,6 +58,10 @@ import {
   loadExerciseSettings,
   loadGoals,
   loadWorkouts,
+  loadWorkoutsNamed,
+  loadAliases,
+  saveAliases,
+  parseAliasLines,
   saveExerciseSettings,
   saveGoals,
   saveWorkout,
@@ -331,7 +335,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
   const kv = env.OAUTH_KV as unknown as KvLike;
   const today = japanTime(now).date;
   const start = addDays(today, -6);
-  const all = await loadWorkouts(kv, addDays(start, -HISTORY_DAYS));
+  const all = await loadWorkoutsNamed(kv, addDays(start, -HISTORY_DAYS));
   const workouts = all.filter((w) => w.date >= start && w.date <= today);
   const history = all.filter((w) => w.date < start);
   const [recovery, body] = await Promise.all([collectRecovery(env, today), collectBody(env)]);
@@ -359,7 +363,7 @@ export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<Da
   const date = jst.hour >= 12 ? jst.date : addDays(jst.date, -1);
   const weekday = new Date(`${date}T00:00:00Z`).getUTCDay(); // 0 = Sunday
   const weekStart = addDays(date, -((weekday + 6) % 7)); // Monday
-  const all = await loadWorkouts(kv, addDays(weekStart, -7 - HISTORY_DAYS));
+  const all = await loadWorkoutsNamed(kv, addDays(weekStart, -7 - HISTORY_DAYS));
   const [recovery, body] = await Promise.all([collectDailyRecovery(env, jst.date), collectBody(env)]);
   return buildDailyFacts({
     date,
@@ -607,7 +611,16 @@ ${PASSWORD_FIELD}
 async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Response> {
   const names = await knownExercises(kv, addDays(today, -HISTORY_DAYS));
   const settings = await loadExerciseSettings(kv);
-  if (!names.length) return page("種目の設定", `${note(text)}<p>まだ種目が記録されていません。先に「実行」ページで、筋トレを同期してください。</p>`);
+  const aliases = await loadAliases(kv);
+  const aliasForm = `<h2>名前の対応</h2>
+<p style="font-size:14px">時計が種目名を記録できず、「lateral raise」のような英語名になるセットを、本来の種目にまとめます。1行に1つ、「英語名 = 日本語名」の形で入力します。</p>
+<form method="post" action="/report/exercises">
+<input type="hidden" name="mode" value="aliases">
+<label>名前の対応<textarea name="aliases" rows="6">${escapeHtml(Object.entries(aliases).map(([from, to]) => `${from} = ${to}`).join("\n"))}</textarea></label>
+${PASSWORD_FIELD}
+<button type="submit">対応を保存する</button>
+</form>`;
+  if (!names.length) return page("種目の設定", `${note(text)}<p>まだ種目が記録されていません。先に「実行」ページで、筋トレを同期してください。</p>${aliasForm}`);
   const rows = names
     .map((name, i) => {
       const s = settings[name] ?? {};
@@ -625,7 +638,8 @@ async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Resp
 <input type="hidden" name="count" value="${names.length}">
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
-</form>`,
+</form>
+${aliasForm}`,
   );
 }
 
@@ -846,6 +860,13 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     if (error) return goalsPage(kv, today, error);
     await saveGoals(kv, goals);
     return goalsPage(kv, today, "保存しました。");
+  }
+
+  if (path === "/report/exercises" && String(form.get("mode") ?? "") === "aliases") {
+    const { aliases, errors } = parseAliasLines(String(form.get("aliases") ?? ""));
+    if (errors.length) return exercisesPage(kv, today, `読み取れない行があります（何も保存していません）：${errors.join(" / ")}`);
+    await saveAliases(kv, aliases);
+    return exercisesPage(kv, today, "名前の対応を保存しました。次のレポートから反映されます。");
   }
 
   if (path === "/report/exercises") {
