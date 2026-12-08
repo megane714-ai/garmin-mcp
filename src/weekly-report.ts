@@ -149,10 +149,77 @@ export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSetting
   await kv.put(SETTINGS_KEY, JSON.stringify(settings));
 }
 
+// ---------------------------------------------------------------- Exercise names: one exercise under two names
+
+/** Maps a name the watch left as a category ("lateral raise") to the exercise it really is. Keys are lower case, without "#2". */
+export type ExerciseAliases = Record<string, string>;
+
+/** Used until the person saves their own list on the exercises page. */
+export const DEFAULT_EXERCISE_ALIASES: ExerciseAliases = {
+  "bench press": "ダンベル・ベンチプレス",
+  flye: "インクライン・ダンベルフライ",
+  "lateral raise": "ダンベル・サイドレイズ",
+  "triceps extension": "ダンベル・ライイング・トライセプスエクステンション",
+};
+
+const ALIASES_KEY = "exercise:aliases";
+
+export const aliasKey = (name: string): string => name.trim().toLowerCase().replace(/\s*#\d+$/, "").replace(/\s+/g, " ");
+
+export async function loadAliases(kv: KvLike): Promise<ExerciseAliases> {
+  try {
+    const raw = await kv.get(ALIASES_KEY);
+    if (raw === null || raw === undefined) return { ...DEFAULT_EXERCISE_ALIASES };
+    const parsed = JSON.parse(raw) as ExerciseAliases;
+    return parsed && typeof parsed === "object" ? parsed : { ...DEFAULT_EXERCISE_ALIASES };
+  } catch {
+    return { ...DEFAULT_EXERCISE_ALIASES };
+  }
+}
+
+export async function saveAliases(kv: KvLike, aliases: ExerciseAliases): Promise<void> {
+  await kv.put(ALIASES_KEY, JSON.stringify(aliases));
+}
+
+/** Reads lines such as "lateral raise = ダンベル・サイドレイズ" (also ＝ or →). */
+export function parseAliasLines(text: string): { aliases: ExerciseAliases; errors: string[] } {
+  const aliases: ExerciseAliases = {};
+  const errors: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(.{1,60}?)\s*(?:=|＝|→|->)\s*(.{1,60})$/.exec(line);
+    const from = m ? aliasKey(m[1]!) : "";
+    const to = m ? m[2]!.trim() : "";
+    if (!from || !to || from === aliasKey(to)) errors.push(line.slice(0, 60));
+    else aliases[from] = to;
+  }
+  return { aliases, errors };
+}
+
+/** Renames the exercises by the aliases and merges those that now share a name (their sets are put together, in order). */
+export function applyAliases(workouts: StoredWorkout[], aliases: ExerciseAliases): StoredWorkout[] {
+  return workouts.map((w) => {
+    const merged: StoredExercise[] = [];
+    for (const e of w.exercises) {
+      const name = aliases[aliasKey(e.exercise)] ?? e.exercise;
+      const same = merged.find((m) => m.exercise === name);
+      if (same) same.sets.push(...e.sets);
+      else merged.push({ ...e, exercise: name, sets: [...e.sets] });
+    }
+    return { ...w, exercises: merged };
+  });
+}
+
+/** The stored workouts since a date, with exercise names unified by the aliases. */
+export async function loadWorkoutsNamed(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
+  return applyAliases(await loadWorkouts(kv, sinceDate), await loadAliases(kv));
+}
+
 /** Every exercise name seen in the stored workouts (for the settings page). */
 export async function knownExercises(kv: KvLike, sinceDate: string): Promise<string[]> {
   const names = new Set<string>();
-  for (const w of await loadWorkouts(kv, sinceDate)) for (const e of cleanWorkout(w).workout.exercises) names.add(e.exercise);
+  for (const w of await loadWorkoutsNamed(kv, sinceDate)) for (const e of cleanWorkout(w).workout.exercises) names.add(e.exercise);
   return [...names].sort((a, b) => a.localeCompare(b, "ja"));
 }
 
