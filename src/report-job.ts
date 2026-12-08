@@ -23,10 +23,16 @@ import {
   buildDailyFacts,
   buildFacts,
   composeGoalReview,
-  loadPlanDays,
+  loadPlanWeek,
+  loadRoutine,
   nextMondayAfter,
-  savePlanDays,
-  type PlanDays,
+  savePlanWeek,
+  saveRoutine,
+  cleanBusy,
+  SLOTS,
+  SLOT_LABEL,
+  type BusyMap,
+  type Slot,
   correctExercise,
   DEFAULT_GROUP_TARGET_SETS,
   EXPECTED_GROUPS,
@@ -335,7 +341,8 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     manualLogs: await loadManualLogs(kv, start),
     goals: await loadGoals(kv),
     targets: await loadGroupTargets(kv),
-    planDays: await loadPlanDays(kv),
+    planWeek: await loadPlanWeek(kv),
+    planRoutine: await loadRoutine(kv),
   });
 }
 
@@ -619,27 +626,45 @@ ${PASSWORD_FIELD}
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
 const WEEKDAY_NAMES = ["日", "月", "火", "水", "木", "金", "土"];
 
+/** One card per weekday: three "something planned" boxes (and, for the week form, a gym box). */
+function dayCards(prefix: string, busy: BusyMap, gymDays?: number[]): string {
+  return WEEK_ORDER.map((d) => {
+    const boxes = SLOTS.map(
+      (s) => `<label style="margin-right:.8rem"><input type="checkbox" name="${prefix}b_${d}_${s}" value="1"${busy[String(d)]?.includes(s) ? " checked" : ""}> ${SLOT_LABEL[s]}</label>`,
+    ).join("");
+    const gym = gymDays ? `<label style="margin-left:.2rem"><input type="checkbox" name="${prefix}g_${d}" value="1"${gymDays.includes(d) ? " checked" : ""}> <b>ジム候補</b></label>` : "";
+    return `<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${WEEKDAY_NAMES[d]}</b>　${boxes}${gym}</div>`;
+  }).join("");
+}
+
+function readBusy(form: FormData, prefix: string): BusyMap {
+  const busy: Record<string, Slot[]> = {};
+  for (const d of WEEK_ORDER) busy[String(d)] = SLOTS.filter((s) => form.get(`${prefix}b_${d}_${s}`) === "1");
+  return cleanBusy(busy);
+}
+
 async function planPage(kv: KvLike, today: string, text = ""): Promise<Response> {
   const weekStart = nextMondayAfter(today);
-  const saved = await loadPlanDays(kv);
+  const [saved, routine] = [await loadPlanWeek(kv), await loadRoutine(kv)];
   const same = saved?.weekStart === weekStart;
-  const row = (prefix: string, picked: number[]): string =>
-    WEEK_ORDER.map(
-      (d) => `<label style="display:inline-block;margin:.3rem .8rem .3rem 0"><input type="checkbox" name="${prefix}${d}" value="1"${picked.includes(d) ? " checked" : ""}> ${WEEKDAY_NAMES[d]}</label>`,
-    ).join("");
-  const status = !saved ? "まだ申告がありません。" : same ? "この週の申告は済んでいます。" : "この週は未申告です。前回の曜日を、そのまま引き継ぎます。";
+  const status = same ? "この週の申告は済んでいます。" : "この週は未申告です。いつもの予定が入っています。";
   return page(
     "来週の予定",
-    `${note(text)}<p>来週（${escapeHtml(weekStart)} の週）に、トレーニングできそうな曜日を選びます。週報の「来週の予定」に使われます。${status}</p>
+    `${note(text)}<h2>来週（${escapeHtml(weekStart)} の週）</h2>
+<p>予定がある時間帯に、チェックを入れます（仕事、飲み会など）。トレーニングは、チェックのない時間帯に組まれます。次に、ジムに行けそうな日を選びます。${status}</p>
 <form method="post" action="/report/plan">
-<h2>ジムに行けそうな日</h2>
-<div>${row("g_", saved?.gymDays ?? [])}</div>
-<p style="font-size:14px">脚と背中は、ジムの日に入れます。2日以上選ぶと、脚と背中が別の日になります。</p>
-<h2>ジム以外で、時計で筋トレできる日</h2>
-<div>${row("h_", saved?.homeDays ?? [])}</div>
-<p style="font-size:14px">胸・三頭筋・肩・二頭筋を、この日に分けて入れます。同じ曜日を、両方に選んだ場合は、ジムの日になります。</p>
+<input type="hidden" name="mode" value="week">
+${dayCards("w_", same ? saved!.busy : routine, saved?.gymDays ?? [])}
 ${PASSWORD_FIELD}
-<button type="submit">保存する</button>
+<button type="submit">この週を保存する</button>
+</form>
+<h2>いつもの予定（初期値）</h2>
+<p style="font-size:14px">毎週ほぼ同じ予定を、ここに登録しておくと、上の欄に最初から入ります。初期値は、平日の午前・午後が予定ありです。</p>
+<form method="post" action="/report/plan">
+<input type="hidden" name="mode" value="routine">
+${dayCards("r_", routine)}
+${PASSWORD_FIELD}
+<button type="submit">いつもの予定を保存する</button>
 </form>`,
   );
 }
@@ -781,10 +806,13 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
   }
 
   if (path === "/report/plan") {
-    const pick = (prefix: string): number[] => WEEK_ORDER.filter((d) => form.get(`${prefix}${d}`) === "1");
-    const plan: PlanDays = { weekStart: nextMondayAfter(today), gymDays: pick("g_"), homeDays: pick("h_") };
-    await savePlanDays(kv, plan);
-    return planPage(kv, today, "保存しました。");
+    if (String(form.get("mode") ?? "") === "routine") {
+      await saveRoutine(kv, readBusy(form, "r_"));
+      return planPage(kv, today, "いつもの予定を保存しました。");
+    }
+    const gymDays = WEEK_ORDER.filter((d) => form.get(`w_g_${d}`) === "1");
+    await savePlanWeek(kv, { weekStart: nextMondayAfter(today), busy: readBusy(form, "w_"), gymDays });
+    return planPage(kv, today, "この週の予定を保存しました。");
   }
 
   if (path === "/report/targets") {
