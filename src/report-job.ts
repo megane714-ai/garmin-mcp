@@ -23,6 +23,12 @@ import {
   buildDailyFacts,
   buildFacts,
   composeGoalReview,
+  correctExercise,
+  DEFAULT_GROUP_TARGET_SETS,
+  EXPECTED_GROUPS,
+  loadGroupTargets,
+  saveGroupTargets,
+  type GroupTargets,
   composeReport,
   loadWorkout,
   manualId,
@@ -174,7 +180,7 @@ export async function syncWorkouts(
       const id = String(activity.activityId);
       const date = activityDate(activity);
       const old = await loadWorkout(kv, id);
-      if (!date || !old) continue;
+      if (!date || !old || old.edited) continue;
       try {
         const sets = await fetchActivitySets(garmin, id);
         const exercises = Array.isArray(sets.exercises) ? (sets.exercises as StoredExercise[]) : [];
@@ -324,6 +330,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     body,
     manualLogs: await loadManualLogs(kv, start),
     goals: await loadGoals(kv),
+    targets: await loadGroupTargets(kv),
   });
 }
 
@@ -348,6 +355,7 @@ export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<Da
     body,
     manualLogs: await loadManualLogs(kv, date, date),
     goals: await loadGoals(kv),
+    targets: await loadGroupTargets(kv),
   });
 }
 
@@ -415,7 +423,7 @@ async function sameText(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
+const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
 
 function page(title: string, body: string, status = 200): Response {
   const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
@@ -473,6 +481,16 @@ function logPage(today: string, text = ""): Response {
 ${PASSWORD_FIELD}
 <button type="submit">追加する</button>
 </form>
+<h2>回数・重量の修正</h2>
+<p style="font-size:14px">Garmin Connectで直した内容は、こちらには届きません。ここで直すと、その日のその種目のセットを置き換えます（以後、読み直しで上書きされません）。種目名は、レポートに出ている名前のとおりに入力します。重量を省くと、元の重量を引き継ぎます。</p>
+<pre>インクラインディップス 7,6,6,4</pre>
+<form method="post" action="/report/log">
+<input type="hidden" name="mode" value="fix">
+<label>日付<input name="date" value="${escapeHtml(today)}" required></label>
+<label>種目と、直した後の回数（1行に1種目）<textarea name="text" rows="2" required></textarea></label>
+${PASSWORD_FIELD}
+<button type="submit">修正する</button>
+</form>
 <h2>ひとことメモ</h2>
 <p style="font-size:14px">数字にならない出来事（体調・痛みなど）は、メモとして残せます。</p>
 <form method="post" action="/report/log">
@@ -504,6 +522,21 @@ async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Resp
 <form method="post" action="/report/exercises">
 <div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th></tr>${rows}</table></div>
 <input type="hidden" name="count" value="${names.length}">
+${PASSWORD_FIELD}
+<button type="submit">保存する</button>
+</form>`,
+  );
+}
+
+async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
+  const targets = await loadGroupTargets(kv);
+  const rows = EXPECTED_GROUPS.map(
+    (g) => `<label>${escapeHtml(g)}（セット／週）<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? DEFAULT_GROUP_TARGET_SETS}"></label>`,
+  ).join("");
+  return page(
+    "部位ごとの週間目標",
+    `${note(text)}<p>各部位を、1週間（月曜から）に何セットやるかの目標です。日報と週報で、進み具合を表示します。筋肥大の目安は、1部位あたり週10〜20セットです。</p>
+<form method="post" action="/report/targets">${rows}
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
 </form>`,
@@ -574,13 +607,13 @@ function readGoals(form: FormData): { goals: Goals; error?: string } {
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals"].includes(path)) return null;
+  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   const kv = kvBinding;
   const now = new Date();
   const today = japanTime(now).date;
   const show = (text = ""): Promise<Response> | Response =>
-    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : exercisesPage(kv, today, text);
+    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : path === "/report/targets" ? targetsPage(kv, text) : exercisesPage(kv, today, text);
 
   if (request.method === "GET") return show();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
@@ -602,6 +635,24 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       await addManualLog(kv, { date, text });
       return logPage(today, "メモを追加しました。次のレポートに含まれます。");
     }
+    if (String(form.get("mode") ?? "") === "fix") {
+      const parsedFix = parseGymLines(text);
+      if (parsedFix.errors.length || !parsedFix.exercises.length) return logPage(today, `読み取れない行があります（何も変更していません）：${parsedFix.errors.join(" / ") || "種目が見つかりません"}`);
+      const dayWorkouts = await loadWorkouts(kv, date).then((all) => all.filter((w) => w.date === date));
+      let fixed = 0;
+      const missing: string[] = [];
+      for (const ex of parsedFix.exercises) {
+        const changed = correctExercise(dayWorkouts, ex.exercise, ex.sets);
+        if (!changed.length) missing.push(ex.exercise);
+        for (const w of changed) {
+          await saveWorkout(kv, w);
+          const i = dayWorkouts.findIndex((d) => d.activityId === w.activityId);
+          if (i >= 0) dayWorkouts[i] = w;
+          fixed += 1;
+        }
+      }
+      return logPage(today, missing.length ? `見つからない種目：${missing.join("・")}（${date} の記録にある名前と同じか確認してください）。直せた分：${fixed}件` : `${fixed}件を修正しました。`);
+    }
     const group = String(form.get("group") ?? "");
     if (!MANUAL_GROUPS.includes(group)) return logPage(today, "部位を選んでください。");
     const parsed = parseGymLines(text);
@@ -611,6 +662,16 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     await saveWorkout(kv, merged);
     const sets = parsed.exercises.reduce((n, e) => n + e.sets.length, 0);
     return logPage(today, `${date} ${group}：${parsed.exercises.length}種目・${sets}セットを追加しました。次のレポートに含まれます。`);
+  }
+
+  if (path === "/report/targets") {
+    const next: GroupTargets = {};
+    for (const g of EXPECTED_GROUPS) {
+      const n = Number(form.get(`t_${g}`));
+      if (Number.isInteger(n) && n >= 1 && n <= 40 && n !== DEFAULT_GROUP_TARGET_SETS) next[g] = n;
+    }
+    await saveGroupTargets(kv, next);
+    return targetsPage(kv, "保存しました。");
   }
 
   if (path === "/report/goals") {
