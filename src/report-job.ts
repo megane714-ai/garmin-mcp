@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { isReportDue, japanTime, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
+import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 import {
@@ -362,22 +362,105 @@ export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<Da
 export interface JobResult {
   outcome: "not_due" | "done";
   sync?: SyncResult | { error: string };
-  reports: { kind: ReportKind; outcome: "sent" | "send_failed" | "too_many_attempts" | "error"; provider?: string; telegramStatus?: number }[];
+  reports: {
+    kind: ReportKind;
+    outcome: "sent" | "send_failed" | "too_many_attempts" | "error" | "prepared" | "prepare_failed";
+    provider?: string;
+    telegramStatus?: number;
+    /** Where the sent text came from: written ahead of time, written at send time, or an older advance copy (the fresh try failed). */
+    source?: "prepared" | "fresh" | "stale_prepared";
+  }[];
+}
+
+// ---- Texts written ahead of the send time, so the AI text is ready (and a busy AI can be retried) before it is due.
+
+const PREPARED_PREFIX = "report:prepared:";
+const PREPARE_ATTEMPTS_PREFIX = "report:prepare-attempts:";
+const MAX_PREPARE_ATTEMPTS = 3;
+
+interface Prepared {
+  text: string;
+  provider: string;
+  cover: string;
+  fingerprint: string;
+}
+
+/** The date a report sent now would cover (the daily report covers yesterday until noon, as in gatherDailyFacts). */
+function coverDate(kind: ReportKind, now: Date): string {
+  const jst = japanTime(now);
+  return kind === "daily" && jst.hour < 12 ? addDays(jst.date, -1) : jst.date;
+}
+
+/** Changes whenever a saved workout is added, removed or corrected. */
+async function dataFingerprint(kv: KvLike, now: Date): Promise<string> {
+  const all = await loadWorkouts(kv, addDays(japanTime(now).date, -8));
+  const joined = all.map((w) => `${w.activityId}:${workoutFingerprint(w)}`).join("\n");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(joined)));
+  return Array.from(digest.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function loadPrepared(kv: KvLike, kind: ReportKind, now: Date): Promise<Prepared | null> {
+  try {
+    return JSON.parse((await kv.get(`${PREPARED_PREFIX}${kind}:${japanTime(now).date}`)) ?? "null") as Prepared | null;
+  } catch {
+    return null;
+  }
+}
+
+/** In the hour before the send time, writes the AI text and keeps it. One try per cron tick, at most 3. Returns null when nothing was due. */
+async function prepareOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<JobResult["reports"][number] | null> {
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  const schedule = await loadSchedule(kv, kind);
+  const jst = japanTime(now);
+  if (!schedule.enabled || !schedule.days.includes(jst.weekday) || schedule.hour < 1 || jst.hour !== schedule.hour - 1) return null;
+  if (await loadPrepared(kv, kind, now)) return null;
+  const attemptsKey = `${PREPARE_ATTEMPTS_PREFIX}${kind}:${jst.date}`;
+  const attempts = Number((await kv.get(attemptsKey)) ?? "0");
+  if (attempts >= MAX_PREPARE_ATTEMPTS) return null;
+  await kv.put(attemptsKey, String(attempts + 1), { expirationTtl: 2 * 86400 });
+  try {
+    const facts = kind === "daily" ? await gatherDailyFacts(env, now) : await gatherFacts(env, now);
+    const { text, provider } = await composeReport(env, facts);
+    if (provider === "none") return { kind, outcome: "prepare_failed" }; // the plain text is not worth keeping: try again at the next tick
+    const prepared: Prepared = { text, provider, cover: coverDate(kind, now), fingerprint: await dataFingerprint(kv, now) };
+    await kv.put(`${PREPARED_PREFIX}${kind}:${jst.date}`, JSON.stringify(prepared), { expirationTtl: 2 * 86400 });
+    return { kind, outcome: "prepared", provider };
+  } catch {
+    return { kind, outcome: "prepare_failed" };
+  }
 }
 
 async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<JobResult["reports"][number] | null> {
   const kv = env.OAUTH_KV as unknown as KvLike;
-  if (!(await isReportDue(kv, now, kind))) return null;
+  if (!(await isReportDue(kv, now, kind))) return prepareOne(env, now, kind);
   const key = `${ATTEMPTS_PREFIX}${kind}:${japanTime(now).date}`;
   const attempts = Number((await kv.get(key)) ?? "0");
   if (attempts >= MAX_ATTEMPTS_PER_DAY) return { kind, outcome: "too_many_attempts" };
   await kv.put(key, String(attempts + 1), { expirationTtl: 2 * 86400 });
   try {
-    const facts = kind === "daily" ? await gatherDailyFacts(env, now) : await gatherFacts(env, now);
-    const { text, provider } = await composeReport(env, facts);
+    // Use the text written ahead of time when no workout has changed since; otherwise write a fresh one.
+    const prepared = await loadPrepared(kv, kind, now);
+    const usable = prepared && prepared.cover === coverDate(kind, now) && prepared.fingerprint === (await dataFingerprint(kv, now));
+    let text: string;
+    let provider: string;
+    let source: "prepared" | "fresh" | "stale_prepared";
+    if (usable) {
+      ({ text, provider } = prepared);
+      source = "prepared";
+    } else {
+      const facts = kind === "daily" ? await gatherDailyFacts(env, now) : await gatherFacts(env, now);
+      ({ text, provider } = await composeReport(env, facts));
+      source = "fresh";
+      if (provider === "none" && prepared) {
+        // The AI is not answering now: an AI text from before beats a bare summary, with a note that it may miss the latest records.
+        text = `${prepared.text}\n\n（配信前に作成した文章です。その後の記録は反映されていない場合があります）`;
+        provider = prepared.provider;
+        source = "stale_prepared";
+      }
+    }
     const sent = await sendTelegram(env, text);
     if (sent.ok) await markReportSent(kv, now, kind);
-    return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, telegramStatus: sent.status || undefined };
+    return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, source, telegramStatus: sent.status || undefined };
   } catch {
     return { kind, outcome: "error" };
   }
