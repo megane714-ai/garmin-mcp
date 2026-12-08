@@ -38,11 +38,12 @@ import {
   EXPECTED_GROUPS,
   loadGroupTargets,
   saveGroupTargets,
-  loadGroupFrequency,
-  saveGroupFrequency,
-  frequencyOf,
-  DEFAULT_GROUP_FREQUENCY,
-  type GroupFrequency,
+  loadGroupPlacement,
+  saveGroupPlacement,
+  placementOf,
+  DEFAULT_PLACEMENT,
+  MAX_SESSIONS_PER_PLACE,
+  type GroupPlacement,
   type GroupTargets,
   composeReport,
   loadWorkout,
@@ -352,7 +353,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     targets: await loadGroupTargets(kv),
     planWeek: await loadPlanWeek(kv),
     planRoutine: await loadRoutine(kv),
-    frequency: await loadGroupFrequency(kv),
+    placement: await loadGroupPlacement(kv),
   });
 }
 
@@ -690,17 +691,19 @@ ${PASSWORD_FIELD}
 }
 
 async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
-  const [targets, frequency] = [await loadGroupTargets(kv), await loadGroupFrequency(kv)];
+  const [targets, placement] = [await loadGroupTargets(kv), await loadGroupPlacement(kv)];
+  const select = (name: string, value: number): string =>
+    `<select name="${name}" style="font-size:16px;padding:.6rem;width:100%">${Array.from({ length: MAX_SESSIONS_PER_PLACE + 1 }, (_, n) => `<option value="${n}"${n === value ? " selected" : ""}>${n}回</option>`).join("")}</select>`;
   const rows = EXPECTED_GROUPS.map((g) => {
-    const times = frequencyOf(frequency, g);
-    const options = [1, 2, 3].map((n) => `<option value="${n}"${n === times ? " selected" : ""}>週${n}回</option>`).join("");
+    const where = placementOf(placement, g);
     return `<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(g)}</b>
 <label>週のセット数<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? DEFAULT_GROUP_TARGET_SETS}"></label>
-<label>トレーニングする回数<select name="f_${escapeHtml(g)}" style="font-size:16px;padding:.6rem;width:100%">${options}</select></label></div>`;
+<label>家（時計で）で、週に${select(`h_${escapeHtml(g)}`, where.home)}</label>
+<label>ジムで、週に${select(`y_${escapeHtml(g)}`, where.gym)}</label></div>`;
   }).join("");
   return page(
     "部位ごとの週間目標",
-    `${note(text)}<p>各部位を、1週間（月曜から）に何セット、何回に分けてやるかの目標です。日報と週報で進み具合を表示し、来週の予定にも使います。筋肥大の目安は、1部位あたり週10〜20セットです。2回にすると、セット数を回数で割って、別の日に入れます（背中の初期値は週2回で、家とジムに分けます）。</p>
+    `${note(text)}<p>各部位を、1週間（月曜から）に何セットやるか、そのうち家とジムで何回に分けてやるかを決めます。日報と週報で進み具合を表示し、来週の予定にも使います。筋肥大の目安は、1部位あたり週10〜20セットです。複数回にすると、セット数を回数で割って、別の日に入れます。初期値は、脚はジム1回、胸は家2回とジム1回、背中は家1回とジム1回、肩・二頭筋・三頭筋は家1回です。</p>
 <form method="post" action="/report/targets">${rows}
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
@@ -846,13 +849,23 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       if (Number.isInteger(n) && n >= 1 && n <= 40 && n !== DEFAULT_GROUP_TARGET_SETS) next[g] = n;
     }
     await saveGroupTargets(kv, next);
-    const nextFrequency: GroupFrequency = {};
+    const nextPlacement: GroupPlacement = {};
+    const prior = await loadGroupPlacement(kv);
+    const problems: string[] = [];
     for (const g of EXPECTED_GROUPS) {
-      const n = Number(form.get(`f_${g}`));
-      if (Number.isInteger(n) && n >= 1 && n <= 3 && n !== (DEFAULT_GROUP_FREQUENCY[g] ?? 1)) nextFrequency[g] = n;
+      const home = Number(form.get(`h_${g}`));
+      const gym = Number(form.get(`y_${g}`));
+      if (!Number.isInteger(home) || !Number.isInteger(gym) || home < 0 || gym < 0 || home > MAX_SESSIONS_PER_PLACE || gym > MAX_SESSIONS_PER_PLACE) continue;
+      if (home + gym < 1) {
+        problems.push(g);
+        if (prior[g]) nextPlacement[g] = prior[g]!;
+        continue;
+      }
+      const base = DEFAULT_PLACEMENT[g]!;
+      if (home !== base.home || gym !== base.gym) nextPlacement[g] = { home, gym };
     }
-    await saveGroupFrequency(kv, nextFrequency);
-    return targetsPage(kv, "保存しました。");
+    await saveGroupPlacement(kv, nextPlacement);
+    return targetsPage(kv, problems.length ? `保存しました。ただし、${problems.join("・")}は、家とジムの回数が両方0のため、前の設定のままです。` : "保存しました。");
   }
 
   if (path === "/report/goals") {
