@@ -16,6 +16,7 @@ import { GarminMCP } from "./mcp";
 import { logDailySummary, runDailySummary, type SummaryEnv } from "./summary";
 import { handleTanitaConnect, type TanitaEnv } from "./tanita";
 import { handleReportSettings, type ReportEnv } from "./report-settings";
+import { handleReportAdmin, logReportJob, runReportJob, type ReportJobEnv } from "./report-job";
 
 // Durable Object class referenced by wrangler.jsonc (MCP_OBJECT binding).
 export { GarminMCP };
@@ -65,6 +66,8 @@ export default {
     if (tanita) return tanita;
     const reportSettings = await handleReportSettings(request, env as unknown as ReportEnv, env.OAUTH_KV);
     if (reportSettings) return reportSettings;
+const reportAdmin = await handleReportAdmin(request, env as unknown as ReportJobEnv, env.OAUTH_KV);
+if (reportAdmin) return reportAdmin;
 		const { origin } = new URL(request.url);
 		let provider: OAuthProvider<Env>;
 		try {
@@ -86,5 +89,10 @@ export default {
 		} catch (error) {
 			console.error("Daily summary failed:", error instanceof Error ? error.name : "unknown error");
 		}
+try {
+  logReportJob(await runReportJob(env as unknown as ReportJobEnv, new Date(controller.scheduledTime)));
+} catch (error) {
+  console.error("Report job failed:", error instanceof Error ? error.message : error);
+}
 	},
 } satisfies ExportedHandler<Env>;
