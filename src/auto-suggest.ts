@@ -217,6 +217,17 @@ export async function applyGoalSuggestions(kv: KvLike, levels: GoalLevel[]): Pro
   return n;
 }
 
+/** Removes one proposal without adopting it ("見送り"). It may come back in a later week if it still applies. */
+export async function dismissSuggestion(kv: KvLike, kind: "target" | "goal", key: string): Promise<boolean> {
+  const s = await loadSuggestions(kv);
+  if (!s) return false;
+  const targets = kind === "target" ? s.targets.filter((t) => t.group !== key) : s.targets;
+  const goals = kind === "goal" ? s.goals.filter((g) => g.level !== key) : s.goals;
+  const changed = targets.length !== s.targets.length || goals.length !== s.goals.length;
+  if (changed) await kv.put(KEY, JSON.stringify({ ...s, targets, goals }));
+  return changed;
+}
+
 /** The lines added to the weekly report. Empty when there is nothing to propose. */
 export function renderSuggestions(s: Suggestions | null): string {
   if (!s) return "";
