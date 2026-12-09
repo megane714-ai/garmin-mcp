@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
+import { unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
@@ -50,6 +50,7 @@ import {
   loadWorkout,
   manualId,
   MANUAL_GROUPS,
+  aliasKey,
   mergeManualWorkout,
   parseGymLines,
   workoutFingerprint,
@@ -59,6 +60,10 @@ import {
   knownExercises,
   loadExerciseSettings,
   loadGoals,
+  loadGroupOverrides,
+  saveGroupOverrides,
+  parseGroupLines,
+  groupOfExercise,
   loadWorkouts,
   loadWorkoutsNamed,
   loadAliases,
@@ -659,6 +664,17 @@ async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Resp
   const names = await knownExercises(kv, addDays(today, -HISTORY_DAYS));
   const settings = await loadExerciseSettings(kv);
   const aliases = await loadAliases(kv);
+  const overrides = await loadGroupOverrides(kv);
+  const detected = names.map((n) => `${n} → ${groupOfExercise(n, null, overrides)}`);
+  const groupForm = `<h2>種目の部位</h2>
+<p style="font-size:14px">ジムのメニューのように、アクティビティの名前に部位がない記録は、種目ごとに部位を判定して、胸・背中・脚などに分けて集計します。判定が違う種目や「その他」になった種目は、1行に1つ、「種目名 = 部位」の形で入力します（部位：胸・背中・肩・脚・二頭筋・三頭筋・腹・その他）。</p>
+${detected.length ? `<details><summary>いまの判定（${detected.length}種目）</summary><p style="font-size:13px">${detected.map(escapeHtml).join("<br>")}</p></details>` : ""}
+<form method="post" action="/report/exercises">
+<input type="hidden" name="mode" value="groups">
+<label>種目の部位<textarea name="groups" rows="5">${escapeHtml(Object.entries(overrides).map(([from, to]) => `${from} = ${to}`).join("\n"))}</textarea></label>
+${PASSWORD_FIELD}
+<button type="submit">部位を保存する</button>
+</form>`;
   const aliasForm = `<h2>名前の対応</h2>
 <p style="font-size:14px">時計が種目名を記録できず、「lateral raise」のような英語名になるセットを、本来の種目にまとめます。1行に1つ、「英語名 = 日本語名」の形で入力します。</p>
 <form method="post" action="/report/exercises">
@@ -666,7 +682,8 @@ async function exercisesPage(kv: KvLike, today: string, text = ""): Promise<Resp
 <label>名前の対応<textarea name="aliases" rows="6">${escapeHtml(Object.entries(aliases).map(([from, to]) => `${from} = ${to}`).join("\n"))}</textarea></label>
 ${PASSWORD_FIELD}
 <button type="submit">対応を保存する</button>
-</form>`;
+</form>
+${groupForm}`;
   if (!names.length) return page("種目の設定", `${note(text)}<p>まだ種目が記録されていません。先に「実行」ページで、筋トレを同期してください。</p>${aliasForm}`);
   const rows = names
     .map((name, i) => {
@@ -760,6 +777,16 @@ ${PASSWORD_FIELD}
 async function suggestPage(kv: KvLike, text = ""): Promise<Response> {
   const s = await loadSuggestions(kv);
   const parts: string[] = [];
+  // exercises whose muscle group is not decided yet: choose from a list (worked out live, so a saved choice disappears at once)
+  const today = japanTime(new Date()).date;
+  const todo = unclassifiedExercises(await loadWorkoutsNamed(kv, addDays(today, -56)), today);
+  if (todo.length) {
+    parts.push("<h2>部位を選んでください</h2><p style=\"font-size:14px\">次の種目は、名前から部位を判定できませんでした。選んで保存すると、胸・背中などの集計に入ります。</p>");
+    todo.forEach((name) => {
+      const options = MANUAL_GROUPS.filter((g) => g !== "その他").map((g) => `<option value="${escapeHtml(g)}">${escapeHtml(g)}</option>`).join("");
+      parts.push(`<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(name)}</b><form method="post" action="/report/suggest"><input type="hidden" name="kind" value="group"><input type="hidden" name="name" value="${escapeHtml(name)}"><select name="group" style="font-size:16px;padding:.6rem;width:100%">${options}</select>${PASSWORD_FIELD}<button type="submit">この部位にする</button></form></div>`);
+    });
+  }
   if (s) {
     if (s.targets.length) {
       parts.push(`<h2>部位ごとの週セット数</h2>`);
@@ -922,6 +949,13 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       const n = await applyGoalSuggestions(kv, [level]);
       return suggestPage(kv, n ? "目標を設定しました。" : "その提案は、すでにありません。");
     }
+    if (kind === "group") {
+      const name = String(form.get("name") ?? "").trim();
+      const group = String(form.get("group") ?? "");
+      if (!name || !MANUAL_GROUPS.includes(group)) return suggestPage(kv, "部位を読み取れませんでした。");
+      await saveGroupOverrides(kv, { ...(await loadGroupOverrides(kv)), [aliasKey(name)]: group });
+      return suggestPage(kv, `「${name}」を${group}にしました。次のレポートから反映されます。`);
+    }
     return suggestPage(kv);
   }
 
@@ -956,6 +990,13 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     if (error) return goalsPage(kv, today, error);
     await saveGoals(kv, goals);
     return goalsPage(kv, today, "保存しました。");
+  }
+
+  if (path === "/report/exercises" && String(form.get("mode") ?? "") === "groups") {
+    const { overrides, errors } = parseGroupLines(String(form.get("groups") ?? ""));
+    if (errors.length) return exercisesPage(kv, today, `読み取れない行があります（何も保存していません）：${errors.join(" / ")}`);
+    await saveGroupOverrides(kv, overrides);
+    return exercisesPage(kv, today, "種目の部位を保存しました。次のレポートから反映されます。");
   }
 
   if (path === "/report/exercises" && String(form.get("mode") ?? "") === "aliases") {
