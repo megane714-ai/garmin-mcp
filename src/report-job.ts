@@ -542,6 +542,42 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
   }
 }
 
+const KEY_NOTICE_KEY = "garmin:key-notice";
+
+/** When Garmin refuses the key (401 / 403), tell the person in Telegram, with the steps, at most once a day. */
+async function notifyGarminKeyProblem(env: ReportJobEnv, now: Date, sync: JobResult["sync"]): Promise<void> {
+  const error = (sync as { error?: string } | undefined)?.error;
+  if (!error || !/\b(401|403)\b/.test(error)) return;
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  if (await kv.get(KEY_NOTICE_KEY)) return;
+  await kv.put(KEY_NOTICE_KEY, japanTime(now).date, { expirationTtl: 20 * 3600 });
+  await sendTelegram(
+    env,
+    "⚠️ Garminのデータを読み取れません。Garmin Personal APIキーの期限が切れた可能性があります。\n\n直し方：\n1. Garminのサイトで、新しいPersonal APIキーを作成する\n2. Cloudflareのダッシュボードで、このWorker（garmin-mcp）の「設定」→「変数とシークレット」を開く\n3. GARMIN_PERSONAL_API_KEY を、新しいキーに書き換えて保存する\n\n直るまで、この通知は1日1回だけ送ります。",
+  );
+}
+
+const KEY_ALERT_PREFIX = "garmin:key-alert:";
+
+/** True when a Garmin error looks like a rejected or expired Personal API key. */
+export function looksLikeKeyProblem(text: string): boolean {
+  return /\b(401|403)\b|unauthori[sz]ed|forbidden|expired|invalid.*key/i.test(text);
+}
+
+/** Tells the person, once a day, that the Garmin key probably needs renewing, with the steps. Returns true when a message was sent. */
+export async function alertIfKeyProblem(env: ReportJobEnv, now: Date, errorText: string): Promise<boolean> {
+  if (!looksLikeKeyProblem(errorText)) return false;
+  const kv = env.OAUTH_KV as unknown as KvLike;
+  const key = `${KEY_ALERT_PREFIX}${japanTime(now).date}`;
+  if (await kv.get(key)) return false;
+  const sent = await sendTelegram(
+    env,
+    "⚠️ Garminのデータを読み取れません。Personal APIキーの期限切れの可能性があります。\n\n直し方：\n1. Garmin Connectで、新しいPersonal APIキーを作る\n2. Cloudflareで、このWorkerの「設定」→「変数とシークレット」を開く\n3. GARMIN_PERSONAL_API_KEY を、新しいキーに置き換えて保存する\n4. 保存したあと、デプロイが終わるのを待つ\n\nこの通知は、1日に1回だけ送ります。",
+  );
+  if (sent.ok) await kv.put(key, "1", { expirationTtl: 2 * 86400 });
+  return sent.ok;
+}
+
 /** One cron tick: sync new workouts, then send the daily and the weekly report if they are due. */
 export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobResult> {
   let sync: JobResult["sync"];
@@ -549,7 +585,13 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
     sync = await syncWorkouts(env, now);
   } catch (error) {
     sync = { error: message(error) };
+    try {
+      await alertIfKeyProblem(env, now, message(error));
+    } catch {
+      // the alert is a courtesy: the job goes on
+    }
   }
+  await notifyGarminKeyProblem(env, now, sync);
   const reports: JobResult["reports"] = [];
   for (const kind of ["daily", "weekly"] as const) {
     const r = await runOne(env, now, kind);
@@ -881,7 +923,7 @@ function readGoals(form: FormData): { goals: Goals; error?: string } {
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding);
+  if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding, undefined, new Date(), { refreshSuggestions: async () => void (await gatherFacts(env, new Date())) });
   if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan", "/report/suggest", "/telegram/setup"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   const kv = kvBinding;
