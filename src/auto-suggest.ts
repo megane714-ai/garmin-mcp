@@ -34,6 +34,17 @@ export interface GoalSuggestion {
   goal: Goal;
   reason: string;
 }
+/** Exercises whose muscle group could not be worked out (under "その他"), in the last weeks. */
+export function unclassifiedExercises(all: StoredWorkout[], today: string): string[] {
+  const from = shiftDate(today, -56);
+  const names = new Set<string>();
+  for (const w of all) {
+    if (w.name !== "その他" || w.date < from) continue;
+    for (const e of w.exercises) if (e.sets.some((x) => typeof x.reps === "number" && x.reps > 0)) names.add(e.exercise);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b, "ja"));
+}
+
 export interface Suggestions {
   /** The day the suggestions were made (YYYY-MM-DD). */
   madeOn: string;
@@ -42,6 +53,8 @@ export interface Suggestions {
   /** Short goal that was set automatically, if any. */
   autoSetShort: boolean;
   notes: string[];
+  /** Exercises that need a muscle group chosen by hand. */
+  unclassified: string[];
 }
 
 const KEY = "suggest:latest";
@@ -156,7 +169,7 @@ export async function makeSuggestions(kv: KvLike, all: StoredWorkout[], today: s
       autoSetShort = true;
     } else pending.push(g);
   }
-  const result: Suggestions = { madeOn: today, targets: items, goals: pending, autoSetShort, notes };
+  const result: Suggestions = { madeOn: today, targets: items, goals: pending, autoSetShort, notes, unclassified: unclassifiedExercises(all, today) };
   await kv.put(KEY, JSON.stringify(result));
   return result;
 }
@@ -197,7 +210,7 @@ export async function applyGoalSuggestions(kv: KvLike, levels: GoalLevel[]): Pro
   for (const g of s.goals) {
     if (!levels.includes(g.level)) continue;
     goals[g.level] = g.goal;
-    n +=1;
+    n += 1;
   }
   await saveGoals(kv, goals);
   await kv.put(KEY, JSON.stringify({ ...s, goals: s.goals.filter((g) => !levels.includes(g.level)) }));
@@ -211,9 +224,13 @@ export function renderSuggestions(s: Suggestions | null): string {
   for (const t of s.targets) lines.push(`・${t.group}の週セット数：${t.from}→${t.to}（${t.reason}）`);
   for (const g of s.goals) lines.push(`・${LEVEL_LABEL[g.level]}目標の案「${g.goal.title}」（${g.goal.startDate.slice(5).replace("-", "/")}〜${g.goal.endDate.slice(5).replace("-", "/")}）`);
   if (s.autoSetShort) lines.push("・短期目標は、来週分を自動で設定しました。");
-  if (!lines.length) return "";
-  lines.push("・採用は /report/suggest でボタンを押すだけです。押さなければ、今の設定のままです。");
-  return ["■AIからの提案", ...lines].join("\n");
+  const todo = (s.unclassified ?? []).map((n) => `・種目「${n}」の部位が、まだ決まっていません。`);
+  if (!lines.length && !todo.length) return "";
+  const out: string[] = [];
+  if (lines.length) out.push("■AIからの提案", ...lines);
+  if (todo.length) out.push(...(out.length ? [""] : []), "■設定のお願い", ...todo);
+  out.push("・どちらも /report/suggest で、ボタンか選択だけで済みます。押さなければ、今の設定のままです。");
+  return out.join("\n");
 }
 
 // ---- END OF auto-suggest.ts ----
