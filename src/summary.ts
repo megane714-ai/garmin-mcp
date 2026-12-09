@@ -282,7 +282,7 @@ export function formatMorningMessage(data: MorningData, weekday: number): string
 	if (data.garminError && !data.sleep) {
 		lines.push(
 			`⚠️ Garminのデータを読み取れませんでした：${escapeHtml(data.garminError)}`,
-			"Garmin Personal APIキーの期限が切れている場合は、新しいキーを作成し、<code>npm run setup -- --update-key</code> を実行してください。",
+			"Garmin Personal APIキーの期限が切れている場合は、新しいキーを作り、Cloudflareの「設定」→「変数とシークレット」で GARMIN_PERSONAL_API_KEY を置き換えてください。",
 		);
 		return lines.join("\n");
 	}
