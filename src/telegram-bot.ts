@@ -14,6 +14,7 @@ import {
   DEFAULT_ROUTINE,
   groupOfExercise,
   inferGymDays,
+  loadGoals,
   loadGroupOverrides,
   loadGroupPlacement,
   loadGroupTargets,
@@ -42,7 +43,7 @@ import {
   type StoredExercise,
   type StoredWorkout,
 } from "./weekly-report";
-import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, unclassifiedExercises } from "./auto-suggest";
+import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
 
 export interface BotEnv {
@@ -101,6 +102,7 @@ export async function registerWebhook(env: BotEnv, kv: KvLike, origin: string, c
       { command: "suggest", description: "提案を見る" },
       { command: "parts", description: "種目の部位を選ぶ" },
       { command: "plan", description: "来週の予定を変える" },
+      { command: "goals", description: "目標を見る・今週の目標を作る" },
       { command: "links", description: "設定ページのリンク" },
       { command: "undo", description: "直前のジム記録を取り消す" },
     ],
@@ -145,6 +147,7 @@ const MENU_TEXT = `健康管理ボットです。ボタンか、次の言葉を�
 ・提案：目標やセット数の提案を見る
 ・部位：部位が決まっていない種目を選ぶ
 ・予定：来週の予定を変える
+・目標：いまの目標を見る／今週の短期目標を作る
 ・設定：設定ページのリンク
 ・取消：直前のジム記録を取り消す`;
 
@@ -157,7 +160,13 @@ function menuMarkup(): Markup {
   };
 }
 
+/** Work only the Worker side can do (it needs Garmin): injected by the route so this file stays free of it. */
+export interface BotHooks {
+  refreshSuggestions?: () => Promise<void>;
+}
+
 interface Ctx {
+  hooks?: BotHooks;
   env: BotEnv;
   kv: KvLike;
   call: TgCall;
@@ -282,7 +291,17 @@ async function undoLastGymLog(ctx: Ctx): Promise<void> {
 // ---------------------------------------------------------------- Proposals and muscle groups
 
 async function showSuggestions(ctx: Ctx): Promise<void> {
-  const s = await loadSuggestions(ctx.kv);
+  let s = await loadSuggestions(ctx.kv);
+  // none made today yet: make them now (the weekly report makes them too)
+  if ((!s || s.madeOn !== japanTime(ctx.now).date) && ctx.hooks?.refreshSuggestions) {
+    await send(ctx, "直近の記録から、提案を作っています。少し待ってください。");
+    try {
+      await ctx.hooks.refreshSuggestions();
+    } catch {
+      // fall back to what is stored
+    }
+    s = await loadSuggestions(ctx.kv);
+  }
   let shown = 0;
   for (const t of s?.targets ?? []) {
     shown += 1;
@@ -360,6 +379,26 @@ async function showPlanResult(ctx: Ctx): Promise<void> {
   await send(ctx, renderNextWeekPlan({ nextWeek: plan } as unknown as ReportFacts));
 }
 
+// ---------------------------------------------------------------- Goals
+
+async function showGoals(ctx: Ctx): Promise<void> {
+  const goals = await loadGoals(ctx.kv);
+  const label: [string, string][] = [["long", "長期"], ["mid", "中期"], ["short", "短期"]];
+  const lines = label.map(([key, name]) => {
+    const g = goals[key as "long" | "mid" | "short"];
+    return g && g.title ? `・${name}：${g.title}（${g.startDate.slice(5).replace("-", "/")}〜${g.endDate.slice(5).replace("-", "/")}）` : `・${name}：未設定`;
+  });
+  await send(ctx, `いまの目標です。\n${lines.join("\n")}`, {
+    inline_keyboard: [[{ text: "今週の短期目標を作る", callback_data: "cmd:short" }], [{ text: "提案を見る", callback_data: "cmd:suggest" }]],
+  });
+}
+
+async function makeShortGoal(ctx: Ctx): Promise<void> {
+  const today = japanTime(ctx.now).date;
+  const goal = await resetShortGoal(ctx.kv, await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today);
+  await send(ctx, `✅ 短期目標を設定しました。\n${goal.title}\n${goal.startDate}〜${goal.endDate}\n${goal.details ?? ""}`);
+}
+
 // ---------------------------------------------------------------- Links
 
 const LINKS: [string, string][] = [
@@ -389,6 +428,7 @@ const COMMANDS: [RegExp, (ctx: Ctx) => Promise<void>][] = [
   [/^\/?(suggest)(@\w+)?$|^提案$/i, showSuggestions],
   [/^\/?(parts)(@\w+)?$|^部位$/i, showUnclassified],
   [/^\/?(plan)(@\w+)?$|^予定$/i, showPlanEditor],
+  [/^\/?(goals)(@\w+)?$|^目標$/i, showGoals],
   [/^\/?(links)(@\w+)?$|^(設定|ページ|リンク)$/i, showLinks],
   [/^\/?(undo)(@\w+)?$|^(取消|取り消し|取消し)$/i, undoLastGymLog],
 ];
@@ -420,6 +460,7 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
     if (part[1] === "parts") return showUnclassified(ctx);
     if (part[1] === "plan") return showPlanEditor(ctx);
     if (part[1] === "links") return showLinks(ctx);
+    if (part[1] === "short") return makeShortGoal(ctx);
     return;
   }
   if (part[0] === "sg" || part[0] === "sx") {
@@ -482,20 +523,20 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
 }
 
 /** Handles one update from Telegram. Anything not from the configured chat is ignored. */
-export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: TgCall, now = new Date()): Promise<void> {
+export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: TgCall, now = new Date(), hooks?: BotHooks): Promise<void> {
   const query = update.callback_query as Json | undefined;
   const message = (update.message as Json | undefined) ?? (query?.message as Json | undefined);
   const chat = message?.chat as Json | undefined;
   const chatId = chat?.id !== undefined ? String(chat.id) : "";
   if (!chatId || chatId !== String(env.TELEGRAM_CHAT_ID ?? "")) return;
-  const ctx: Ctx = { env, kv, call, now, chatId };
+  const ctx: Ctx = { env, kv, call, now, chatId, hooks };
   if (query) return handleCallback(ctx, query);
   const text = (update.message as Json | undefined)?.text;
   if (typeof text === "string" && text.trim()) await handleMessage(ctx, text.slice(0, 2000));
 }
 
 /** POST /telegram/webhook. Always answers 200 once the secret is right, so Telegram does not resend the same update. */
-export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: KvLike, call?: TgCall, now = new Date()): Promise<Response> {
+export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: KvLike, call?: TgCall, now = new Date(), hooks?: BotHooks): Promise<Response> {
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID || !env.MCP_ADMIN_PASSWORD) return new Response("not configured", { status: 503 });
   const given = request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
@@ -505,7 +546,7 @@ export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: K
   if (diff !== 0) return new Response("forbidden", { status: 403 });
   try {
     const update = (await request.json()) as Json;
-    await handleUpdate(update, env, kv, call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now);
+    await handleUpdate(update, env, kv, call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, hooks);
   } catch (error) {
     console.log({ event: "telegram_webhook", outcome: "error", message: error instanceof Error ? error.message.slice(0, 120) : "unknown" });
   }
