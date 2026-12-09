@@ -36,6 +36,8 @@ export interface StoredWorkout {
   source?: "garmin" | "manual";
   /** true = the person corrected some reps or weights by hand; a re-read from Garmin must not overwrite it. */
   edited?: boolean;
+  /** Set when a gym session was split by muscle group (see splitMixedWorkouts). */
+  venue?: "gym" | "home";
 }
 
 export interface ExerciseSetting {
@@ -211,9 +213,104 @@ export function applyAliases(workouts: StoredWorkout[], aliases: ExerciseAliases
   });
 }
 
+// ---------------------------------------------------------------- Muscle group of each exercise (for sessions that mix groups, e.g. a gym menu)
+
+export type GroupOverrides = Record<string, string>;
+const GROUP_OVERRIDES_KEY = "exercise:groups";
+
+/** Words in a Japanese exercise name that point to a muscle group. Checked in this order. */
+const NAME_RULES: [RegExp, string][] = [
+  [/トライセプス|プレスダウン|キックバック|フレンチ|triceps/i, "三頭筋"],
+  [/腹|クランチ|シットアップ|レッグレイズ|プランク|アブローラー|アブドミナル|crunch|sit ?up|plank|leg raise/i, "腹"],
+  [/レッグ|スクワット|ランジ|カーフ|ヒップ|アブダクション|アダクション|ハムストリング|大腿|臀|デッドリフト|squat|lunge|calf|leg|hip|deadlift/i, "脚"],
+  [/カール|ハンマー|プリーチャー|バイセプス|curl|biceps/i, "二頭筋"],
+  [/ラット|プルダウン|ローイング|ロー(?![テラ])|懸垂|チンニング|プルアップ|ハイパーエクステンション|バックエクステンション|シュラッグ|背|pull ?up|row|shrug/i, "背中"],
+  [/インクライン|デクライン|ベンチ|チェスト|ペック|フライ|プッシュアップ|腕立|ディップス|bench|flye|fly|push ?up|chest/i, "胸"],
+  [/ショルダー|サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト|アーノルド|アップライト|shoulder|lateral|raise/i, "肩"],
+];
+
+/** Garmin's own exercise categories (English names kept in `category`). */
+const CATEGORY_GROUPS: Record<string, string> = {
+  "bench press": "胸", flye: "胸", "push up": "胸",
+  "shoulder press": "肩", "lateral raise": "肩", "shoulder stability": "肩", shrug: "背中",
+  curl: "二頭筋", "triceps extension": "三頭筋",
+  row: "背中", "pull up": "背中", hyperextension: "背中", deadlift: "脚",
+  squat: "脚", lunge: "脚", "leg curl": "脚", "calf raise": "脚", "hip raise": "脚", "hip stability": "脚", "hip swing": "脚",
+  crunch: "腹", "sit up": "腹", "leg raise": "腹", plank: "腹", core: "腹",
+};
+
+/** The muscle group of an exercise: the person's own setting first, then the name, then Garmin's category, else "その他". */
+export function groupOfExercise(name: string, category: string | null, overrides: GroupOverrides = {}): string {
+  const own = overrides[aliasKey(name)];
+  if (own && MANUAL_GROUPS.includes(own)) return own;
+  for (const [re, group] of NAME_RULES) if (re.test(name)) return group;
+  const byCategory = category ? CATEGORY_GROUPS[category.toLowerCase()] : undefined;
+  return byCategory ?? "その他";
+}
+
+const GROUP_WORDS = ["胸", "背中", "肩", "脚", "足", "二頭筋", "三頭筋"];
+const isGymName = (name: string): boolean => /ジム|体育館|gym/i.test(name);
+
+/**
+ * A session whose name does not say a muscle group (a gym menu such as "体育館", or the watch's default name) is split into one
+ * session per muscle group, each exercise going to its own group. Sets of one exercise done in different moments are already one
+ * exercise here, so doing the machines in any order gives the same result. Sessions named for a group ("胸") are left as they are.
+ */
+export function splitMixedWorkouts(workouts: StoredWorkout[], overrides: GroupOverrides = {}): StoredWorkout[] {
+  const out: StoredWorkout[] = [];
+  for (const w of workouts) {
+    if (GROUP_WORDS.some((g) => w.name.includes(g)) || w.source === "manual") {
+      out.push(w);
+      continue;
+    }
+    const byGroup = new Map<string, StoredExercise[]>();
+    for (const e of w.exercises) {
+      const group = groupOfExercise(e.exercise, e.category, overrides);
+      byGroup.set(group, [...(byGroup.get(group) ?? []), e]);
+    }
+    if (!byGroup.size) {
+      out.push(w);
+      continue;
+    }
+    for (const [group, exercises] of byGroup) {
+      out.push({ ...w, activityId: `${w.activityId}#${group}`, name: group, exercises, venue: isGymName(w.name) ? "gym" : w.venue });
+    }
+  }
+  return out;
+}
+
+export async function loadGroupOverrides(kv: KvLike): Promise<GroupOverrides> {
+  try {
+    const parsed = JSON.parse((await kv.get(GROUP_OVERRIDES_KEY)) ?? "{}") as GroupOverrides;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveGroupOverrides(kv: KvLike, overrides: GroupOverrides): Promise<void> {
+  await kv.put(GROUP_OVERRIDES_KEY, JSON.stringify(overrides));
+}
+
+/** Reads lines such as "ラットプルダウン = 背中". */
+export function parseGroupLines(text: string): { overrides: GroupOverrides; errors: string[] } {
+  const overrides: GroupOverrides = {};
+  const errors: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(.{1,60}?)\s*(?:=|＝|→|->)\s*(.{1,10})$/.exec(line);
+    const name = m ? aliasKey(m[1]!) : "";
+    const group = m ? m[2]!.trim() : "";
+    if (!name || !MANUAL_GROUPS.includes(group)) errors.push(line.slice(0, 60));
+    else overrides[name] = group;
+  }
+  return { overrides, errors };
+}
+
 /** The stored workouts since a date, with exercise names unified by the aliases. */
 export async function loadWorkoutsNamed(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
-  return applyAliases(await loadWorkouts(kv, sinceDate), await loadAliases(kv));
+  return splitMixedWorkouts(applyAliases(await loadWorkouts(kv, sinceDate), await loadAliases(kv)), await loadGroupOverrides(kv));
 }
 
 /** Every exercise name seen in the stored workouts (for the settings page). */
@@ -632,7 +729,7 @@ export function inferGymDays(recent: StoredWorkout[], today: string, count: numb
   const from = shiftDate(today, -34);
   const tally = new Map<number, number>();
   for (const w of recent) {
-    if (w.source !== "manual" || w.date < from || w.date > today) continue;
+    if ((w.source !== "manual" && w.venue !== "gym") || w.date < from || w.date > today) continue;
     const weekday = new Date(`${w.date}T00:00:00Z`).getUTCDay();
     tally.set(weekday, (tally.get(weekday) ?? 0) + 1);
   }
@@ -1040,6 +1137,16 @@ function bodyNow(body: Record<string, unknown> | null | undefined): BodyNow | nu
   return latest && typeof latest === "object" ? latest : null;
 }
 
+/** A note naming the exercises whose muscle group could not be worked out (they were put under "その他"). */
+export function unclassifiedNotes(workouts: StoredWorkout[]): string[] {
+  const names = new Set<string>();
+  for (const raw of workouts) {
+    if (raw.name !== "その他") continue;
+    for (const e of cleanWorkout(raw).workout.exercises) names.add(e.exercise);
+  }
+  return names.size ? [`部位を判定できなかった種目があります：${[...names].join("、")}。/report/suggest で、部位を選ぶだけで設定できます。`] : [];
+}
+
 export function buildFacts(input: ReportInput): ReportFacts {
   const groups = volumeByGroup(input.workouts);
   const all = [...input.history, ...input.workouts];
@@ -1049,6 +1156,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
   if (!input.workouts.length) dataNotes.push("この期間に、時計で記録された筋トレがありません。");
   const manualSessions = input.workouts.filter((w) => w.source === "manual").length;
   if (!manualSessions && !(input.manualLogs ?? []).length) dataNotes.push("時計に記録していない筋トレ（ジムのマシンなど）は、手入力がないため含まれていません。");
+  dataNotes.push(...unclassifiedNotes(input.workouts));
   dataNotes.push(...recoveryGaps(input.recovery));
   if (input.body === undefined || input.body === null) dataNotes.push("体組成のデータは取得できませんでした。");
   if (input.recovery === undefined || input.recovery === null) dataNotes.push("睡眠などの回復データは取得できませんでした。");
@@ -1134,6 +1242,7 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
   }
   const dataNotes: string[] = [];
   const goals = goalStatuses(input.goals ?? {}, input.date, bodyNow(input.body), input.weekSoFar.length);
+  dataNotes.push(...unclassifiedNotes(input.today));
   dataNotes.push(...recoveryGaps(input.recovery));
   return {
     kind: "daily",
