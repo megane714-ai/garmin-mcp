@@ -16,6 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
+import { handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
@@ -532,7 +533,8 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
         source = "stale_prepared";
       }
     }
-    const sent = await sendTelegram(env, text);
+    const origin = await siteOrigin(kv);
+    const sent = await sendTelegram(env, linkify(text, origin), reportButtons(text, origin) ?? undefined);
     if (sent.ok) await markReportSent(kv, now, kind);
     return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, source, telegramStatus: sent.status || undefined };
   } catch {
@@ -774,6 +776,14 @@ ${PASSWORD_FIELD}
   );
 }
 
+function setupPage(text = ""): Response {
+  return page(
+    "Telegramの受信設定",
+    `${note(text)}<p>ボットに送ったメッセージやボタンの操作を、このサービスが受け取れるようにします。最初に1回だけ押せば、あとは不要です（アドレスやパスワードを変えたときは、もう一度押してください）。</p>
+<form method="post" action="/telegram/setup">${PASSWORD_FIELD}<button type="submit">受信設定をする</button></form>`,
+  );
+}
+
 async function suggestPage(kv: KvLike, text = ""): Promise<Response> {
   const s = await loadSuggestions(kv);
   const parts: string[] = [];
@@ -871,13 +881,14 @@ function readGoals(form: FormData): { goals: Goals; error?: string } {
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan", "/report/suggest"].includes(path)) return null;
+  if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding);
+  if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan", "/report/suggest", "/telegram/setup"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   const kv = kvBinding;
   const now = new Date();
   const today = japanTime(now).date;
   const show = (text = ""): Promise<Response> | Response =>
-    path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : path === "/report/targets" ? targetsPage(kv, text) : path === "/report/plan" ? planPage(kv, today, text) : path === "/report/suggest" ? suggestPage(kv, text) : exercisesPage(kv, today, text);
+    path === "/telegram/setup" ? setupPage(text) : path === "/report/run" ? runPage("", text) : path === "/report/log" ? logPage(today, text) : path === "/report/goals" ? goalsPage(kv, today, text) : path === "/report/targets" ? targetsPage(kv, text) : path === "/report/plan" ? planPage(kv, today, text) : path === "/report/suggest" ? suggestPage(kv, text) : exercisesPage(kv, today, text);
 
   if (request.method === "GET") return show();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
@@ -890,6 +901,11 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     return show("パスワードが違います。");
   }
   await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
+
+  if (path === "/telegram/setup") {
+    const result = await registerWebhook(env, kv, new URL(request.url).origin);
+    return setupPage(result.detail);
+  }
 
   if (path === "/report/log") {
     const date = String(form.get("date") ?? "").trim();
@@ -1044,7 +1060,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       const { text, provider } = await composeGoalReview(env, await gatherFacts(env, now));
       let status = `目標の確認を作成：${provider === "none" ? "AIなしの簡易版" : provider}`;
       if (goalsMatch[1] === "send") {
-        const sent = await sendTelegram(env, text);
+        const sent = await sendTelegram(env, linkify(text, await siteOrigin(kv)), reportButtons(text, await siteOrigin(kv)) ?? undefined);
         status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
       }
       return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
@@ -1056,7 +1072,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       const { text, provider } = await composeReport(env, facts);
       let status = `${kind === "daily" ? "日報" : "週報"}を作成：${provider === "none" ? "AIなしの簡易版" : provider}`;
       if (match[2] === "send") {
-        const sent = await sendTelegram(env, text);
+        const sent = await sendTelegram(env, linkify(text, await siteOrigin(kv)), reportButtons(text, await siteOrigin(kv)) ?? undefined);
         status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
       }
       return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
