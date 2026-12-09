@@ -114,10 +114,15 @@ export function suggestGoals(opts: {
 
   // a short goal is replaced only when it has ended or ends within a day or two, so a goal the person set for this week is never overwritten midweek
   if (!hasActive(goals.short, shiftDate(today, 2))) {
+    // made midweek: from today to Sunday; made on a Sunday: next Monday's week
+    const weekday = new Date(`${today}T00:00:00Z`).getUTCDay(); // 0 = Sunday
+    const partial = weekday !== 0 && !hasActive(goals.short, today);
+    const from = partial ? today : start;
+    const to = partial ? shiftDate(today, 7 - weekday) : shiftDate(start, 6);
     out.push({
       level: "short",
-      reason: "毎週、計画に合わせて自動で設定します。",
-      goal: { title: `週${sessions}回の筋トレと、各部位の目標セットの達成`, details: `部位ごとの週のセット数：${targetLine}`, startDate: start, endDate: shiftDate(start, 6), sessionsPerWeek: sessions },
+      reason: partial ? "今週の残り（今日から日曜まで）の目標を、自動で設定します。" : "来週（月曜から日曜まで）の目標を、自動で設定します。",
+      goal: { title: `${partial && weekday !== 1 ? "今週の残り：" : ""}週${sessions}回の筋トレと、各部位の目標セットの達成`, details: `部位ごとの週のセット数：${targetLine}`, startDate: from, endDate: to, sessionsPerWeek: sessions },
     });
   }
   if (!hasActive(goals.mid, start)) {
@@ -215,6 +220,16 @@ export async function applyGoalSuggestions(kv: KvLike, levels: GoalLevel[]): Pro
   await saveGoals(kv, goals);
   await kv.put(KEY, JSON.stringify({ ...s, goals: s.goals.filter((g) => !levels.includes(g.level)) }));
   return n;
+}
+
+/** Sets the short goal for now (today to Sunday, or next week when today is Sunday), replacing the current short goal. Used by the "目標" button. */
+export async function resetShortGoal(kv: KvLike, all: StoredWorkout[], today: string): Promise<Goal> {
+  const goals = await loadGoals(kv);
+  const targets = await loadGroupTargets(kv);
+  const [made] = suggestGoals({ today, goals: { ...goals, short: null, mid: { title: "x", startDate: today, endDate: "9999-12-31" }, long: { title: "x", startDate: today, endDate: "9999-12-31" } }, targets, sessionsPerWeek: weeklySessions(all, today), body: null });
+  const goal = made!.goal;
+  await saveGoals(kv, { ...goals, short: goal });
+  return goal;
 }
 
 /** Removes one proposal without adopting it ("見送り"). It may come back in a later week if it still applies. */
