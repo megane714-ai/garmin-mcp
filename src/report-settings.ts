@@ -148,7 +148,7 @@ export function splitTelegramText(text: string, limit = 3900): string[] {
 }
 
 /** Sends a plain-text Telegram message (several messages, in order, when it is too long for one). */
-export async function sendTelegram(env: ReportEnv, text: string): Promise<{ ok: boolean; status: number; detail: string }> {
+export async function sendTelegram(env: ReportEnv, text: string, replyMarkup?: unknown): Promise<{ ok: boolean; status: number; detail: string }> {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
     return { ok: false, status: 0, detail: "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID が、サーバーに見つかりません。「ランタイム変数とシークレット」に登録されているか確認してください。" };
   }
@@ -160,7 +160,7 @@ export async function sendTelegram(env: ReportEnv, text: string): Promise<{ ok: 
       const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: body, disable_web_page_preview: true }),
+        body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: body, disable_web_page_preview: true, ...(replyMarkup && i === chunks.length - 1 ? { reply_markup: replyMarkup } : {}) }),
         signal: AbortSignal.timeout(15_000),
       });
       last = response;
