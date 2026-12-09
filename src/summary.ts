@@ -15,6 +15,7 @@ import { addDays, num, round, summarizeActivity, summarizeDailySummary, summariz
 import { GarminClient } from "./garmin";
 import { describeError, fetchParts } from "./parts";
 import { resolveTimeZone } from "./profile";
+import { morningSummaryAllowed } from "./report-settings";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 
 type Json = Record<string, unknown>;
@@ -375,6 +376,7 @@ export async function sendTelegram(
 export type SummaryOutcome =
 	| "not_configured"
 	| "outside_window"
+	| "disabled"
 	| "already_sent"
 	| "waiting_for_sleep"
 	| "sent"
@@ -404,6 +406,9 @@ export async function runDailySummary(
 	const start = summaryHour(env.DAILY_SUMMARY_HOUR);
 	const deadline = Math.min(start + WAIT_HOURS, 23);
 	if (local.hour < start || local.hour > deadline) return { outcome: "outside_window" };
+
+	// The on/off switch and weekdays on /report/settings (nothing saved = every day, as before).
+	if (!(await morningSummaryAllowed(env.OAUTH_KV as never, local.weekday % 7))) return { outcome: "disabled" };
 
 	const sentKey = `${SENT_KEY_PREFIX}${local.date}`;
 	if (await env.OAUTH_KV.get(sentKey)) return { outcome: "already_sent" };
@@ -445,7 +450,7 @@ export async function runDailySummary(
  * Only the outcome: never dates, health data, the chat ID or the bot token.
  */
 export function logDailySummary(result: SummaryResult): void {
-	if (result.outcome === "not_configured" || result.outcome === "outside_window" || result.outcome === "already_sent") return;
+	if (result.outcome === "not_configured" || result.outcome === "outside_window" || result.outcome === "already_sent" || result.outcome === "disabled") return;
 	const entry: Record<string, unknown> = { event: "daily_summary", outcome: result.outcome };
 	if (result.telegramStatus !== undefined) entry.telegramStatus = result.telegramStatus;
 	if (result.partialErrors) entry.partialErrors = result.partialErrors;
