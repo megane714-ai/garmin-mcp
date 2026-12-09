@@ -1,0 +1,515 @@
+/**
+ * Telegram as the way in: buttons and short messages instead of the browser pages.
+ *
+ *  - POST /telegram/webhook: Telegram sends every message and button press here. Only the configured chat is answered, and only with
+ *    the secret token that /telegram/setup registered (derived from the bot token and the admin password: nothing new to store).
+ *  - Words the bot understands: メニュー, 提案, 部位, 予定, 設定, 取消, and gym lines such as "レッグプレス 100kg×12,12,10".
+ *  - Buttons: adopt / skip a proposal, choose the muscle group of an exercise, toggle the busy slots and gym days of next week.
+ * Pages that need the browser are sent as links (the site address is kept in KV when /telegram/setup runs).
+ */
+import {
+  aliasKey,
+  buildNextWeekPlan,
+  cleanBusy,
+  DEFAULT_ROUTINE,
+  groupOfExercise,
+  inferGymDays,
+  loadGroupOverrides,
+  loadGroupPlacement,
+  loadGroupTargets,
+  loadPlanWeek,
+  loadRoutine,
+  loadWorkout,
+  loadWorkoutsNamed,
+  manualId,
+  MANUAL_GROUPS,
+  mergeManualWorkout,
+  nextMondayAfter,
+  parseGymLines,
+  placementOf,
+  renderNextWeekPlan,
+  saveGroupOverrides,
+  savePlanWeek,
+  saveWorkout,
+  shiftDate,
+  SLOT_LABEL,
+  SLOTS,
+  EXPECTED_GROUPS,
+  type BusyMap,
+  type KvLike,
+  type ReportFacts,
+  type Slot,
+  type StoredExercise,
+  type StoredWorkout,
+} from "./weekly-report";
+import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, unclassifiedExercises } from "./auto-suggest";
+import { japanTime } from "./report-settings";
+
+export interface BotEnv {
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
+  MCP_ADMIN_PASSWORD?: string;
+}
+export type TgResult = { ok: boolean; result?: unknown; description?: string };
+export type TgCall = (method: string, body: Record<string, unknown>) => Promise<TgResult>;
+type Json = Record<string, unknown>;
+type Button = { text: string; callback_data?: string; url?: string };
+type Markup = { inline_keyboard: Button[][] };
+
+const ORIGIN_KEY = "tg:origin";
+const PENDING_KEY = "tg:pending";
+const UNCLASSIFIED_KEY = "tg:unclassified";
+const UNDO_KEY = "tg:undo";
+const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+const GROUP_CHOICES = MANUAL_GROUPS; // 胸 背中 肩 脚 二頭筋 三頭筋 腹 その他
+
+export function makeTgCall(token: string, fetchImpl: typeof fetch = fetch): TgCall {
+  return async (method, body) => {
+    const response = await fetchImpl(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    return (await response.json().catch(() => ({ ok: false }))) as TgResult;
+  };
+}
+
+/** The secret Telegram sends back with every update. Derived, so no new secret has to be registered. */
+export async function webhookSecret(env: BotEnv): Promise<string> {
+  const data = new TextEncoder().encode(`tg-webhook:${env.TELEGRAM_BOT_TOKEN ?? ""}:${env.MCP_ADMIN_PASSWORD ?? ""}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  return Array.from(digest.slice(0, 24), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Points Telegram at this Worker and remembers the site address (for the links in reports and the 設定 button). */
+export async function registerWebhook(env: BotEnv, kv: KvLike, origin: string, call?: TgCall): Promise<{ ok: boolean; detail: string }> {
+  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, detail: "TELEGRAM_BOT_TOKEN が、サーバーに見つかりません。" };
+  const api = call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN);
+  const res = await api("setWebhook", {
+    url: `${origin}/telegram/webhook`,
+    secret_token: await webhookSecret(env),
+    allowed_updates: ["message", "callback_query"],
+    drop_pending_updates: true,
+  });
+  if (!res.ok) return { ok: false, detail: `Telegramが受け付けませんでした：${res.description ?? "不明なエラー"}` };
+  await kv.put(ORIGIN_KEY, origin);
+  await api("setMyCommands", {
+    commands: [
+      { command: "menu", description: "メニューを開く" },
+      { command: "suggest", description: "提案を見る" },
+      { command: "parts", description: "種目の部位を選ぶ" },
+      { command: "plan", description: "来週の予定を変える" },
+      { command: "links", description: "設定ページのリンク" },
+      { command: "undo", description: "直前のジム記録を取り消す" },
+    ],
+  });
+  return { ok: true, detail: "Telegramの受信設定が完了しました。ボットに「メニュー」と送ってみてください。" };
+}
+
+export async function siteOrigin(kv: KvLike): Promise<string | null> {
+  return (await kv.get(ORIGIN_KEY)) || null;
+}
+
+/** "/report/suggest" in a report text becomes a full address (Telegram makes it tappable). */
+export function linkify(text: string, origin: string | null): string {
+  if (!origin) return text;
+  return text.replace(/(^|[^\w/:.])(\/report\/[a-z]+)/g, (_m, pre: string, path: string) => `${pre}${origin}${path}`);
+}
+
+/** Buttons added under a report that has proposals or requests. */
+export function reportButtons(text: string, origin: string | null): Markup | null {
+  if (!/■AIからの提案|■設定のお願い/.test(text)) return null;
+  const row: Button[] = [{ text: "提案を見る", callback_data: "cmd:suggest" }];
+  if (/■設定のお願い/.test(text)) row.push({ text: "部位を選ぶ", callback_data: "cmd:parts" });
+  const rows: Button[][] = [row];
+  if (origin) rows.push([{ text: "設定ページを開く", url: `${origin}/report/suggest` }]);
+  return { inline_keyboard: rows };
+}
+
+// ---------------------------------------------------------------- Helpers
+
+const chunk = <T>(items: T[], size: number): T[][] => {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
+  return rows;
+};
+
+const MENU_TEXT = `健康管理ボットです。ボタンか、次の言葉を送ってください。
+
+・ジム記録：1行に1種目で送ります。例：
+　レッグプレス 100kg×12,12,10
+　ラットプルダウン 45kg 3x10
+　日付は、先頭の行に「昨日」や「12/8」と書きます（なければ今日）
+・提案：目標やセット数の提案を見る
+・部位：部位が決まっていない種目を選ぶ
+・予定：来週の予定を変える
+・設定：設定ページのリンク
+・取消：直前のジム記録を取り消す`;
+
+function menuMarkup(): Markup {
+  return {
+    inline_keyboard: [
+      [{ text: "提案を見る", callback_data: "cmd:suggest" }, { text: "部位を選ぶ", callback_data: "cmd:parts" }],
+      [{ text: "来週の予定を変える", callback_data: "cmd:plan" }, { text: "設定ページ", callback_data: "cmd:links" }],
+    ],
+  };
+}
+
+interface Ctx {
+  env: BotEnv;
+  kv: KvLike;
+  call: TgCall;
+  now: Date;
+  chatId: string;
+}
+
+const send = (ctx: Ctx, text: string, markup?: Markup): Promise<TgResult> =>
+  ctx.call("sendMessage", { chat_id: ctx.chatId, text, disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) });
+
+// ---------------------------------------------------------------- Gym log by message
+
+interface PendingItem {
+  exercise: string;
+  sets: StoredExercise["sets"];
+  group: string | null;
+}
+interface Pending {
+  date: string;
+  items: PendingItem[];
+}
+
+function resolveDate(word: string, today: string): string | null {
+  if (word === "今日") return today;
+  if (word === "昨日") return shiftDate(today, -1);
+  if (word === "おととい" || word === "一昨日") return shiftDate(today, -2);
+  const m = /^(\d{1,2})\/(\d{1,2})$/.exec(word);
+  if (!m) return null;
+  const mm = String(Number(m[1])).padStart(2, "0");
+  const dd = String(Number(m[2])).padStart(2, "0");
+  let candidate = `${today.slice(0, 4)}-${mm}-${dd}`;
+  if (candidate > today) candidate = `${Number(today.slice(0, 4)) - 1}-${mm}-${dd}`;
+  return Number.isNaN(new Date(`${candidate}T00:00:00Z`).getTime()) || Number(m[1]) > 12 ? null : candidate;
+}
+
+/** Splits an optional date line off the front of a gym message. */
+export function splitGymMessage(text: string, today: string): { date: string; body: string } | null {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const head = /^(今日|昨日|おととい|一昨日|\d{1,2}\/\d{1,2})?\s*(?:ジム|体育館)?$/.exec(lines[0]!);
+  if (head && lines.length > 1) {
+    const date = head[1] ? resolveDate(head[1], today) : today;
+    return date ? { date, body: lines.slice(1).join("\n") } : null;
+  }
+  return { date: today, body: lines.join("\n") };
+}
+
+async function finishGymLog(ctx: Ctx, pending: Pending): Promise<void> {
+  const byGroup = new Map<string, StoredExercise[]>();
+  for (const item of pending.items) {
+    const group = item.group ?? "その他";
+    byGroup.set(group, [...(byGroup.get(group) ?? []), { exercise: item.exercise, category: null, sets: item.sets }]);
+  }
+  const undo: { id: string; previous: StoredWorkout | null }[] = [];
+  const lines: string[] = [];
+  for (const [group, exercises] of byGroup) {
+    const id = manualId(pending.date, group);
+    const previous = await loadWorkout(ctx.kv, id);
+    undo.push({ id, previous });
+    await saveWorkout(ctx.kv, mergeManualWorkout(previous, pending.date, group, exercises));
+    lines.push(`・${group}：${exercises.map((e) => `${e.exercise} ${e.sets.length}セット`).join("、")}`);
+  }
+  await ctx.kv.put(UNDO_KEY, JSON.stringify(undo), { expirationTtl: 7 * 86400 });
+  await ctx.kv.put(PENDING_KEY, "", { expirationTtl: 60 });
+  await send(ctx, `✅ ${pending.date.slice(5).replace("-", "/")} のジム記録を保存しました。次のレポートに入ります。\n${lines.join("\n")}\n\n間違えたときは、「取消」と送ってください。`);
+}
+
+async function askNextGroup(ctx: Ctx, pending: Pending): Promise<void> {
+  const index = pending.items.findIndex((i) => i.group === null);
+  if (index < 0) return finishGymLog(ctx, pending);
+  await ctx.kv.put(PENDING_KEY, JSON.stringify(pending), { expirationTtl: 86400 });
+  const buttons = GROUP_CHOICES.map((g) => ({ text: g, callback_data: `pg:${index}:${g}` }));
+  await send(ctx, `「${pending.items[index]!.exercise}」は、どの部位ですか？（選ぶと、次からは自動で同じ部位にします）`, { inline_keyboard: chunk(buttons, 4) });
+}
+
+async function handleGymText(ctx: Ctx, text: string): Promise<boolean> {
+  const today = japanTime(ctx.now).date;
+  const split = splitGymMessage(text, today);
+  if (!split) {
+    await send(ctx, "日付が読み取れませんでした。「昨日」または「12/8」の形で、先頭の行に書いてください。");
+    return true;
+  }
+  const parsed = parseGymLines(split.body);
+  // text with no gym line at all is not a gym message: let the caller show the menu
+  if (!parsed.exercises.length) {
+    if (!parsed.errors.length || !/\d/.test(split.body)) return false;
+    await send(ctx, `読み取れませんでした。何も保存していません。\n・${parsed.errors.join("\n・")}\n\n形：「レッグプレス 100kg×12,12,10」（1行に1種目。重さ・回数が必要です）`);
+    return true;
+  }
+  if (parsed.errors.length) {
+    await send(ctx, `読み取れない行があります。何も保存していません。\n・${parsed.errors.join("\n・")}\n\n形：「レッグプレス 100kg×12,12,10」（1行に1種目）`);
+    return true;
+  }
+  const overrides = await loadGroupOverrides(ctx.kv);
+  const items: PendingItem[] = parsed.exercises.map((e) => {
+    const group = groupOfExercise(e.exercise, e.category, overrides);
+    return { exercise: e.exercise, sets: e.sets, group: group === "その他" ? null : group };
+  });
+  await askNextGroup(ctx, { date: split.date, items });
+  return true;
+}
+
+async function undoLastGymLog(ctx: Ctx): Promise<void> {
+  try {
+    const undo = JSON.parse((await ctx.kv.get(UNDO_KEY)) ?? "[]") as { id: string; previous: StoredWorkout | null }[];
+    if (!undo.length) {
+      await send(ctx, "取り消せるジム記録がありません。");
+      return;
+    }
+    for (const u of undo) {
+      const restore: StoredWorkout =
+        u.previous ?? { activityId: u.id, date: u.id.replace(/^manual-(\d{4}-\d{2}-\d{2})-.*$/, "$1"), name: u.id.replace(/^manual-\d{4}-\d{2}-\d{2}-/, ""), exercises: [], source: "manual" };
+      await saveWorkout(ctx.kv, restore);
+    }
+    await ctx.kv.put(UNDO_KEY, "[]");
+    await send(ctx, "直前のジム記録を取り消しました。");
+  } catch {
+    await send(ctx, "取り消せませんでした。");
+  }
+}
+
+// ---------------------------------------------------------------- Proposals and muscle groups
+
+async function showSuggestions(ctx: Ctx): Promise<void> {
+  const s = await loadSuggestions(ctx.kv);
+  let shown = 0;
+  for (const t of s?.targets ?? []) {
+    shown += 1;
+    await send(ctx, `${t.group}の週のセット数：${t.from}→${t.to}\n${t.reason}`, {
+      inline_keyboard: [[{ text: "採用する", callback_data: `sg:t:${t.group}` }, { text: "見送る", callback_data: `sx:t:${t.group}` }]],
+    });
+  }
+  for (const g of s?.goals ?? []) {
+    shown += 1;
+    await send(ctx, `${g.level === "mid" ? "中期" : g.level === "long" ? "長期" : "短期"}目標の案：${g.goal.title}\n${g.goal.startDate}〜${g.goal.endDate}\n${g.goal.details ?? ""}\n${g.reason}`, {
+      inline_keyboard: [[{ text: "採用する", callback_data: `sg:g:${g.level}` }, { text: "見送る", callback_data: `sx:g:${g.level}` }]],
+    });
+  }
+  if (!shown) await send(ctx, "いまの提案はありません。週報を作ると、直近の記録から更新されます。");
+}
+
+async function showUnclassified(ctx: Ctx): Promise<void> {
+  const today = japanTime(ctx.now).date;
+  const names = unclassifiedExercises(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today).slice(0, 8);
+  await ctx.kv.put(UNCLASSIFIED_KEY, JSON.stringify(names), { expirationTtl: 7 * 86400 });
+  if (!names.length) {
+    await send(ctx, "部位が決まっていない種目は、ありません。");
+    return;
+  }
+  for (const [i, name] of names.entries()) {
+    const buttons = GROUP_CHOICES.filter((g) => g !== "その他").map((g) => ({ text: g, callback_data: `gp:${i}:${g}` }));
+    await send(ctx, `「${name}」は、どの部位ですか？`, { inline_keyboard: chunk(buttons, 4) });
+  }
+}
+
+// ---------------------------------------------------------------- Next week's plan
+
+interface PlanState {
+  weekStart: string;
+  busy: BusyMap;
+  gymDays: number[];
+}
+
+async function planState(ctx: Ctx): Promise<PlanState> {
+  const today = japanTime(ctx.now).date;
+  const weekStart = nextMondayAfter(today);
+  const saved = await loadPlanWeek(ctx.kv);
+  if (saved && saved.weekStart === weekStart) return { weekStart, busy: cleanBusy(saved.busy), gymDays: saved.gymDays };
+  const routine = await loadRoutine(ctx.kv);
+  const placement = await loadGroupPlacement(ctx.kv);
+  const wanted = Math.max(1, ...EXPECTED_GROUPS.map((g) => placementOf(placement, g).gym));
+  const inferred = inferGymDays(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today, wanted);
+  return { weekStart, busy: cleanBusy(routine ?? DEFAULT_ROUTINE), gymDays: saved?.gymDays?.length ? saved.gymDays : inferred };
+}
+
+export function planMarkup(state: PlanState): Markup {
+  const rows: Button[][] = WEEK_ORDER.map((d) => SLOTS.map((slot) => ({
+    text: `${WEEKDAYS[d]}・${SLOT_LABEL[slot]} ${state.busy[String(d)]!.includes(slot) ? "×" : "○"}`,
+    callback_data: `pl:b:${d}:${slot}`,
+  })));
+  rows.push(WEEK_ORDER.map((d) => ({ text: `${state.gymDays.includes(d) ? "✅" : ""}${WEEKDAYS[d]}`, callback_data: `pl:g:${d}` })));
+  rows.push([{ text: "この予定で決める", callback_data: "pl:done" }]);
+  return { inline_keyboard: rows };
+}
+
+const planIntro = (weekStart: string): string =>
+  `${weekStart.slice(5).replace("-", "/")}〜${shiftDate(weekStart, 6).slice(5).replace("-", "/")} の予定です。\n時間帯のボタンは、○＝空き、×＝予定あり（押すと切り替わります）。\n一番下の行は、ジムに行ける日です（✅が付いた日）。`;
+
+async function showPlanEditor(ctx: Ctx): Promise<void> {
+  const state = await planState(ctx);
+  await send(ctx, planIntro(state.weekStart), planMarkup(state));
+}
+
+async function showPlanResult(ctx: Ctx): Promise<void> {
+  const today = japanTime(ctx.now).date;
+  const state = await planState(ctx);
+  await savePlanWeek(ctx.kv, state);
+  const [targets, placement, routine] = [await loadGroupTargets(ctx.kv), await loadGroupPlacement(ctx.kv), await loadRoutine(ctx.kv)];
+  const plan = buildNextWeekPlan(today, state, routine, targets, placement, await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)));
+  await send(ctx, renderNextWeekPlan({ nextWeek: plan } as unknown as ReportFacts));
+}
+
+// ---------------------------------------------------------------- Links
+
+const LINKS: [string, string][] = [
+  ["送信の設定", "/report/settings"],
+  ["提案", "/report/suggest"],
+  ["目標", "/report/goals"],
+  ["部位の目標", "/report/targets"],
+  ["来週の予定", "/report/plan"],
+  ["種目の設定", "/report/exercises"],
+  ["ジム記録", "/report/log"],
+  ["実行", "/report/run"],
+];
+
+async function showLinks(ctx: Ctx): Promise<void> {
+  const origin = await siteOrigin(ctx.kv);
+  if (!origin) {
+    await send(ctx, "サイトのアドレスが、まだ登録されていません。ブラウザで /telegram/setup を一度開いてください。");
+    return;
+  }
+  await send(ctx, "ブラウザで開くページです。パスワードの入力が必要です。", { inline_keyboard: chunk(LINKS.map(([text, path]) => ({ text, url: `${origin}${path}` })), 2) });
+}
+
+// ---------------------------------------------------------------- Dispatch
+
+const COMMANDS: [RegExp, (ctx: Ctx) => Promise<void>][] = [
+  [/^\/?(start|menu|help)(@\w+)?$|^(メニュー|ヘルプ|はじめ|使い方)$/i, (ctx) => send(ctx, MENU_TEXT, menuMarkup()).then(() => undefined)],
+  [/^\/?(suggest)(@\w+)?$|^提案$/i, showSuggestions],
+  [/^\/?(parts)(@\w+)?$|^部位$/i, showUnclassified],
+  [/^\/?(plan)(@\w+)?$|^予定$/i, showPlanEditor],
+  [/^\/?(links)(@\w+)?$|^(設定|ページ|リンク)$/i, showLinks],
+  [/^\/?(undo)(@\w+)?$|^(取消|取り消し|取消し)$/i, undoLastGymLog],
+];
+
+async function handleMessage(ctx: Ctx, text: string): Promise<void> {
+  const trimmed = text.trim();
+  for (const [re, run] of COMMANDS) {
+    if (re.test(trimmed)) return run(ctx);
+  }
+  if (await handleGymText(ctx, trimmed)) return;
+  await send(ctx, "読み取れませんでした。「メニュー」と送ると、使い方が出ます。", menuMarkup());
+}
+
+async function editDone(ctx: Ctx, query: Json, text: string): Promise<void> {
+  const message = query.message as Json | undefined;
+  const messageId = message?.message_id;
+  if (typeof messageId === "number") await ctx.call("editMessageText", { chat_id: ctx.chatId, message_id: messageId, text, reply_markup: { inline_keyboard: [] } });
+}
+
+async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
+  const data = String(query.data ?? "");
+  const answer = (text?: string): Promise<TgResult> => ctx.call("answerCallbackQuery", { callback_query_id: query.id, ...(text ? { text } : {}) });
+  const part = data.split(":");
+  const today = japanTime(ctx.now).date;
+
+  if (part[0] === "cmd") {
+    await answer();
+    if (part[1] === "suggest") return showSuggestions(ctx);
+    if (part[1] === "parts") return showUnclassified(ctx);
+    if (part[1] === "plan") return showPlanEditor(ctx);
+    if (part[1] === "links") return showLinks(ctx);
+    return;
+  }
+  if (part[0] === "sg" || part[0] === "sx") {
+    const kind = part[1] === "g" ? "goal" : "target";
+    const key = part.slice(2).join(":");
+    if (part[0] === "sg") {
+      const n = kind === "goal" ? await applyGoalSuggestions(ctx.kv, [key as "long" | "mid" | "short"]) : await applyTargetSuggestions(ctx.kv, [key]);
+      await answer(n ? "採用しました" : "すでにありません");
+      return editDone(ctx, query, n ? `✅ 採用しました（${kind === "goal" ? "目標" : `${key}の週セット数`}）。` : "この提案は、すでにありません。");
+    }
+    await dismissSuggestion(ctx.kv, kind, key);
+    await answer("見送りました");
+    return editDone(ctx, query, "見送りました。");
+  }
+  if (part[0] === "gp") {
+    const names = JSON.parse((await ctx.kv.get(UNCLASSIFIED_KEY)) ?? "[]") as string[];
+    const name = names[Number(part[1])];
+    const group = part[2] ?? "";
+    if (!name || !MANUAL_GROUPS.includes(group)) return void (await answer("読み取れませんでした"));
+    await saveGroupOverrides(ctx.kv, { ...(await loadGroupOverrides(ctx.kv)), [aliasKey(name)]: group });
+    await answer("保存しました");
+    return editDone(ctx, query, `✅ 「${name}」を${group}にしました。次のレポートから反映されます。`);
+  }
+  if (part[0] === "pg") {
+    const raw = await ctx.kv.get(PENDING_KEY);
+    const pending = raw ? (JSON.parse(raw) as Pending) : null;
+    const item = pending?.items[Number(part[1])];
+    const group = part[2] ?? "";
+    if (!pending || !item || !MANUAL_GROUPS.includes(group)) return void (await answer("もう一度、記録を送ってください"));
+    item.group = group;
+    if (group !== "その他") await saveGroupOverrides(ctx.kv, { ...(await loadGroupOverrides(ctx.kv)), [aliasKey(item.exercise)]: group });
+    await answer(`${group}にしました`);
+    await editDone(ctx, query, `「${item.exercise}」→ ${group}`);
+    return askNextGroup(ctx, pending);
+  }
+  if (part[0] === "pl") {
+    if (part[1] === "done") {
+      await answer("決めました");
+      await editDone(ctx, query, "✅ 来週の予定を決めました。");
+      return showPlanResult(ctx);
+    }
+    const state = await planState(ctx);
+    if (part[1] === "b") {
+      const day = String(Number(part[2]));
+      const slot = part[3] as Slot;
+      if (!SLOTS.includes(slot) || !state.busy[day]) return void (await answer());
+      state.busy[day] = state.busy[day]!.includes(slot) ? state.busy[day]!.filter((s) => s !== slot) : [...state.busy[day]!, slot];
+    } else if (part[1] === "g") {
+      const day = Number(part[2]);
+      state.gymDays = state.gymDays.includes(day) ? state.gymDays.filter((d) => d !== day) : [...state.gymDays, day];
+    }
+    await savePlanWeek(ctx.kv, state);
+    await answer();
+    const message = query.message as Json | undefined;
+    if (typeof message?.message_id === "number") await ctx.call("editMessageReplyMarkup", { chat_id: ctx.chatId, message_id: message.message_id, reply_markup: planMarkup(state) });
+    return;
+  }
+  await answer();
+  void today;
+}
+
+/** Handles one update from Telegram. Anything not from the configured chat is ignored. */
+export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: TgCall, now = new Date()): Promise<void> {
+  const query = update.callback_query as Json | undefined;
+  const message = (update.message as Json | undefined) ?? (query?.message as Json | undefined);
+  const chat = message?.chat as Json | undefined;
+  const chatId = chat?.id !== undefined ? String(chat.id) : "";
+  if (!chatId || chatId !== String(env.TELEGRAM_CHAT_ID ?? "")) return;
+  const ctx: Ctx = { env, kv, call, now, chatId };
+  if (query) return handleCallback(ctx, query);
+  const text = (update.message as Json | undefined)?.text;
+  if (typeof text === "string" && text.trim()) await handleMessage(ctx, text.slice(0, 2000));
+}
+
+/** POST /telegram/webhook. Always answers 200 once the secret is right, so Telegram does not resend the same update. */
+export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: KvLike, call?: TgCall, now = new Date()): Promise<Response> {
+  if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID || !env.MCP_ADMIN_PASSWORD) return new Response("not configured", { status: 503 });
+  const given = request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
+  const expected = await webhookSecret(env);
+  let diff = given.length ^ expected.length;
+  for (let i = 0; i < expected.length; i += 1) diff |= (given.charCodeAt(i) || 0) ^ expected.charCodeAt(i);
+  if (diff !== 0) return new Response("forbidden", { status: 403 });
+  try {
+    const update = (await request.json()) as Json;
+    await handleUpdate(update, env, kv, call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now);
+  } catch (error) {
+    console.log({ event: "telegram_webhook", outcome: "error", message: error instanceof Error ? error.message.slice(0, 120) : "unknown" });
+  }
+  return new Response("ok", { status: 200 });
+}
+
+// ---- END OF telegram-bot.ts ----
