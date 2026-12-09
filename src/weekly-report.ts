@@ -259,6 +259,7 @@ const isGymName = (name: string): boolean => /ジム|体育館|gym/i.test(name);
 export function splitMixedWorkouts(workouts: StoredWorkout[], overrides: GroupOverrides = {}): StoredWorkout[] {
   const out: StoredWorkout[] = [];
   for (const w of workouts) {
+    if (w.source === "manual" && !w.exercises.length) continue; // a manual entry that was undone
     if (GROUP_WORDS.some((g) => w.name.includes(g)) || w.source === "manual") {
       out.push(w);
       continue;
