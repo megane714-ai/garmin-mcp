@@ -42,6 +42,38 @@ export const DEFAULT_SCHEDULES: Record<ReportKind, Schedule> = {
   daily: { enabled: false, days: [], hour: 21 },
 };
 
+// ---------------------------------------------------------------- Morning summary (sleep and recovery numbers): on/off and weekdays
+
+export interface MorningSchedule {
+  enabled: boolean;
+  /** 0 = Sunday ... 6 = Saturday */
+  days: number[];
+}
+const MORNING_KEY = "summary:schedule";
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+
+export function normalizeMorning(value: unknown): MorningSchedule {
+  const raw = (value ?? {}) as Partial<MorningSchedule>;
+  const days = Array.isArray(raw.days) ? [...new Set(raw.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b) : EVERY_DAY;
+  return { enabled: raw.enabled === undefined ? true : Boolean(raw.enabled), days };
+}
+
+/** Nothing saved = the old behaviour: every day. */
+export async function loadMorningSchedule(kv: KvLike): Promise<MorningSchedule> {
+  try {
+    const stored = await kv.get(MORNING_KEY);
+    return stored ? normalizeMorning(JSON.parse(stored)) : { enabled: true, days: [...EVERY_DAY] };
+  } catch {
+    return { enabled: true, days: [...EVERY_DAY] };
+  }
+}
+
+/** weekday: 0 = Sunday ... 6 = Saturday. */
+export async function morningSummaryAllowed(kv: KvLike, weekday: number): Promise<boolean> {
+  const schedule = await loadMorningSchedule(kv);
+  return schedule.enabled && schedule.days.includes(weekday);
+}
+
 // ---------------------------------------------------------------- Schedule
 
 export function normalizeSchedule(value: unknown, kind: ReportKind = "weekly"): Schedule {
@@ -99,21 +131,45 @@ export function describeSchedule(schedule: Schedule): string {
 // ---------------------------------------------------------------- Telegram
 
 /** Sends a plain-text Telegram message. Long text is cut at Telegram's 4096-character limit. */
+/** Telegram takes at most 4096 characters per message: a longer text is split at section marks (■), then at blank lines, then by length. */
+export function splitTelegramText(text: string, limit = 3900): string[] {
+  if (text.length <= limit) return [text];
+  const pieces = text.split(/\n(?=■)/).flatMap((block) => {
+    if (block.length <= limit) return [block];
+    return block.split(/\n\n/).flatMap((para) => (para.length <= limit ? [para] : para.match(new RegExp(`[\\s\\S]{1,${limit}}`, "g")) ?? []));
+  });
+  const chunks: string[] = [];
+  for (const piece of pieces) {
+    const last = chunks[chunks.length - 1];
+    if (last !== undefined && last.length + 1 + piece.length <= limit) chunks[chunks.length - 1] = `${last}\n${piece}`;
+    else chunks.push(piece);
+  }
+  return chunks;
+}
+
+/** Sends a plain-text Telegram message (several messages, in order, when it is too long for one). */
 export async function sendTelegram(env: ReportEnv, text: string): Promise<{ ok: boolean; status: number; detail: string }> {
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
     return { ok: false, status: 0, detail: "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID が、サーバーに見つかりません。「ランタイム変数とシークレット」に登録されているか確認してください。" };
   }
+  const chunks = splitTelegramText(text);
   try {
-    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: text.slice(0, 4096), disable_web_page_preview: true }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (response.ok) return { ok: true, status: response.status, detail: "送信しました。" };
-    const hint =
-      response.status === 401 ? "トークンが違います。" : response.status === 400 ? "チャットIDが違います。" : response.status === 403 ? "ボットに「開始」を押していません。" : "";
-    return { ok: false, status: response.status, detail: `Telegramが拒否しました（HTTP ${response.status}）。${hint}` };
+    let last: Response | null = null;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const body = chunks.length > 1 ? `（${i + 1}/${chunks.length}）\n${chunks[i]}` : chunks[i];
+      const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: body, disable_web_page_preview: true }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      last = response;
+      if (!response.ok) break;
+    }
+    if (last && last.ok) return { ok: true, status: last.status, detail: chunks.length > 1 ? `${chunks.length}通に分けて送信しました。` : "送信しました。" };
+    const status = last?.status ?? 0;
+    const hint = status === 401 ? "トークンが違います。" : status === 400 ? "チャットIDが違います。" : status === 403 ? "ボットに「開始」を押していません。" : "";
+    return { ok: false, status, detail: `Telegramが拒否しました（HTTP ${status}）。${hint}` };
   } catch {
     return { ok: false, status: 0, detail: "Telegramに接続できませんでした。" };
   }
@@ -165,13 +221,25 @@ ${days}
 <label>送る時刻（日本時間）<select name="${prefix}_hour">${hours}</select></label>`;
 }
 
-function settingsForm(weekly: Schedule, daily: Schedule, message = ""): Response {
+function morningSection(schedule: MorningSchedule): string {
+  const days = DAY_NAMES.map(
+    (name, index) => `<label class="c"><input type="checkbox" name="m_day" value="${index}"${schedule.days.includes(index) ? " checked" : ""}><span>${name}曜日</span></label>`,
+  ).join("");
+  const state = !schedule.enabled ? "停止中" : schedule.days.length === 7 ? "毎日" : schedule.days.length ? `${schedule.days.map((d) => DAY_NAMES[d]).join("・")}曜` : "曜日が未選択";
+  return `<h2>朝のまとめ（睡眠・HRV・Body Batteryなどの数値）</h2>
+<p>現在の設定：<strong>${state}</strong>。Garminの数値を送るだけなので、時計やアプリで見られる内容と重なります。不要なら、チェックを外してください。時刻は、朝8時ごろから、睡眠データの同期を待って送ります。</p>
+<label class="c"><input type="checkbox" name="m_enabled" value="1"${schedule.enabled ? " checked" : ""}><span>有効にする</span></label>
+${days}`;
+}
+
+function settingsForm(weekly: Schedule, daily: Schedule, morning: MorningSchedule, message = ""): Response {
   return page(`<h1>レポートの設定</h1>
 ${message ? `<p><strong>${escapeHtml(message)}</strong></p>` : ""}
 <p style="font-size:14px">どちらか片方だけでも、両方でも使えます。指定した時刻以降の最初の確認（15分ごと）で、その日に1回だけ送ります。日報は、夕方（12時以降）に送ると「その日」、朝に送ると「前日」の筋トレをまとめます。</p>
 <form method="post" action="/report/settings">
 ${scheduleSection("weekly", weekly)}
 ${scheduleSection("daily", daily)}
+${morningSection(morning)}
 <h2>管理パスワード</h2>
 <input type="password" name="password" autocomplete="current-password" required>
 <button type="submit" name="action" value="save">保存する</button>
@@ -179,6 +247,10 @@ ${scheduleSection("daily", daily)}
 <button type="submit" name="action" value="test">テスト送信（Telegramに1通送る）</button>
 </form>
 <p style="font-size:14px"><a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/exercises">種目の設定</a></p>`);
+}
+
+function readMorning(form: FormData): MorningSchedule {
+  return normalizeMorning({ enabled: form.get("m_enabled") === "1", days: form.getAll("m_day").map((d) => Number(d)) });
 }
 
 function readSchedule(form: FormData, kind: ReportKind): Schedule {
@@ -203,7 +275,8 @@ export async function handleReportSettings(request: Request, env: ReportEnv, kv:
   if (!env.MCP_ADMIN_PASSWORD) return page("<h1>未設定</h1><p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   const weekly = await loadSchedule(kv, "weekly");
   const daily = await loadSchedule(kv, "daily");
-  if (request.method === "GET") return settingsForm(weekly, daily);
+  const morning = await loadMorningSchedule(kv);
+  if (request.method === "GET") return settingsForm(weekly, daily, morning);
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
 
   const fails = Number((await kv.get(FAIL_KEY)) ?? "0");
@@ -212,24 +285,26 @@ export async function handleReportSettings(request: Request, env: ReportEnv, kv:
   const form = await request.formData();
   if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
     await kv.put(FAIL_KEY, String(fails + 1), { expirationTtl: LOCK_SECONDS });
-    return settingsForm(weekly, daily, "パスワードが違います。");
+    return settingsForm(weekly, daily, morning, "パスワードが違います。");
   }
   await kv.put(FAIL_KEY, "0", { expirationTtl: 60 });
 
   const action = String(form.get("action") ?? "save");
   const nextWeekly = readSchedule(form, "weekly");
   let nextDaily = readSchedule(form, "daily");
+  const nextMorning = readMorning(form);
 
   if (action === "test") {
     const result = await sendTelegram(env, `テスト送信です。\n週報：${describeSchedule(nextWeekly)}\n日報：${describeSchedule(nextDaily)}（日本時間）`);
-    return settingsForm(weekly, daily, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
+    return settingsForm(weekly, daily, morning, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
   }
   if (action === "daily_everyday") nextDaily = { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], hour: 21 };
 
   await kv.put(KEYS.weekly.schedule, JSON.stringify(nextWeekly));
   await kv.put(KEYS.daily.schedule, JSON.stringify(nextDaily));
-  const empty = [nextWeekly, nextDaily].some((x) => x.enabled && !x.days.length);
-  return settingsForm(nextWeekly, nextDaily, empty ? "保存しました。ただし、曜日が1つも選ばれていないレポートは、送られません。" : "保存しました。");
+  await kv.put(MORNING_KEY, JSON.stringify(nextMorning));
+  const empty = [nextWeekly, nextDaily, nextMorning].some((x) => x.enabled && !x.days.length);
+  return settingsForm(nextWeekly, nextDaily, nextMorning, empty ? "保存しました。ただし、曜日が1つも選ばれていないレポートは、送られません。" : "保存しました。");
 }
 
 // ---- END OF report-settings.ts ----
