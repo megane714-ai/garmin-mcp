@@ -275,7 +275,44 @@ async function collectRecovery(env: ReportJobEnv, today: string): Promise<Json |
   if (sleep.status === "fulfilled") recovery.sleepWeek = aggSleep((Array.isArray(sleep.value) ? sleep.value : []).map(toSleep));
   if (hrv.status === "fulfilled") recovery.hrvDays = toHrv(hrv.value).slice(-7);
   if (trends.status === "fulfilled") recovery.trends = compact(trends.value, 4000);
-  return Object.keys(recovery).length ? (compact(recovery, 7000) as Json) : null;
+  const dayRows = await collectDailyRows(garmin, from, to);
+  if (dayRows.length) {
+    recovery.dailyDays = dayRows;
+    recovery.dailyDaysNote = "日別の安静時心拍と、あれば、ストレス・ボディバッテリー（最高・最低・充電量）・血中酸素（平均と最低）。血中酸素の最低値は、睡眠中の手首計測のためばらつきやすく、平均値を重視してください。"; // no English key names here: the gap check reads this text
+  }
+  return Object.keys(recovery).length ? (compact(recovery, 8000) as Json) : null;
+}
+
+const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const objOf = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
+
+/** One short row per day (resting heart rate, stress, Body Battery, SpO2) for the weekly recovery data. A day that cannot be read is left out. */
+async function collectDailyRows(garmin: GarminApi, from: string, to: string): Promise<Json[]> {
+  const dates: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) dates.push(d);
+  const results = await Promise.allSettled(dates.map((calendarDate) => garmin.get("/usersummary-service/usersummary/daily", { calendarDate })));
+  const rows: Json[] = [];
+  results.forEach((r, i) => {
+    if (r.status !== "fulfilled" || !r.value) return;
+    const day = toDaily(r.value);
+    const stress = objOf(day.stress);
+    const battery = objOf(day.bodyBattery);
+    const spo2 = objOf(day.spo2);
+    const row: Json = {
+      date: dates[i],
+      restingHeartRate: numOrNull(objOf(day.heartRate).resting),
+      stressAverage: numOrNull(stress.average),
+      stressLevel: typeof stress.qualifier === "string" ? stress.qualifier : null,
+      bodyBatteryHighest: numOrNull(battery.highest),
+      bodyBatteryLowest: numOrNull(battery.lowest),
+      bodyBatteryCharged: numOrNull(battery.charged),
+      spo2Average: numOrNull(spo2.average),
+      spo2Lowest: numOrNull(spo2.lowest),
+    };
+    const present = Object.fromEntries(Object.entries(row).filter(([, v]) => v !== null)); // a missing value is left out, so it is not mistaken for data
+    if (Object.keys(present).length > 1) rows.push(present);
+  });
+  return rows;
 }
 
 /** Last night's sleep, HRV and today's Body Battery: the short version for the daily report. */
