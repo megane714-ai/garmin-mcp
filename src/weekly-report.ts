@@ -1138,6 +1138,11 @@ function bodyNow(body: Record<string, unknown> | null | undefined): BodyNow | nu
   return latest && typeof latest === "object" ? latest : null;
 }
 
+/** Number of trips: a gym visit split into several muscle groups counts once, and manual entries of one day count once. */
+export function visitCount(workouts: StoredWorkout[]): number {
+  return new Set(workouts.map((w) => (w.source === "manual" ? `manual-${w.date}` : w.activityId.split("#")[0]))).size;
+}
+
 /** A note naming the exercises whose muscle group could not be worked out (they were put under "その他"). */
 export function unclassifiedNotes(workouts: StoredWorkout[]): string[] {
   const names = new Set<string>();
@@ -1161,13 +1166,13 @@ export function buildFacts(input: ReportInput): ReportFacts {
   dataNotes.push(...recoveryGaps(input.recovery));
   if (input.body === undefined || input.body === null) dataNotes.push("体組成のデータは取得できませんでした。");
   if (input.recovery === undefined || input.recovery === null) dataNotes.push("睡眠などの回復データは取得できませんでした。");
-  const goals = goalStatuses(input.goals ?? {}, input.periodEnd, bodyNow(input.body), input.workouts.length);
+  const goals = goalStatuses(input.goals ?? {}, input.periodEnd, bodyNow(input.body), visitCount(input.workouts));
   if (!goals.length) dataNotes.push("目標が未設定です（/report/goals で、長期・中期・短期を設定できます）。");
   return {
     kind: "weekly",
     goal: input.goal ?? "筋肥大",
     period: { start: input.periodStart, end: input.periodEnd },
-    sessions: input.workouts.length,
+    sessions: visitCount(input.workouts),
     totalSets: groups.reduce((n, g) => n + g.sets, 0),
     totalReps: groups.reduce((n, g) => n + g.reps, 0),
     totalVolumeKg: round(groups.reduce((n, g) => n + g.volumeKg, 0)),
@@ -1242,7 +1247,7 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
     for (const e of cleanWorkout(w).workout.exercises) exercises.push({ exercise: e.exercise, sets: describeSets(e.sets), last: lastByExercise.get(e.exercise) ?? null });
   }
   const dataNotes: string[] = [];
-  const goals = goalStatuses(input.goals ?? {}, input.date, bodyNow(input.body), input.weekSoFar.length);
+  const goals = goalStatuses(input.goals ?? {}, input.date, bodyNow(input.body), visitCount(input.weekSoFar));
   dataNotes.push(...unclassifiedNotes(input.today));
   dataNotes.push(...recoveryGaps(input.recovery));
   return {
@@ -1250,7 +1255,7 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
     date: input.date,
     trainedToday: input.today.length > 0,
     today: {
-      sessions: input.today.length,
+      sessions: visitCount(input.today),
       groups: [...new Set(input.today.map((w) => w.name))],
       sets: volumes.reduce((n, g) => n + g.sets, 0),
       reps: volumes.reduce((n, g) => n + g.reps, 0),
@@ -1260,11 +1265,11 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
     records: detectRecords(input.today, input.history),
     week: {
       start: input.weekStart,
-      sessionsSoFar: input.weekSoFar.length,
+      sessionsSoFar: visitCount(input.weekSoFar),
       setsSoFar: week.reduce((n, g) => n + g.sets, 0),
       volumeKgSoFar: round(week.reduce((n, g) => n + g.volumeKg, 0)),
       previousWeekVolumeKg: round(previous.reduce((n, g) => n + g.volumeKg, 0)),
-      previousWeekSessions: input.previousWeek.length,
+      previousWeekSessions: visitCount(input.previousWeek),
     },
     goals: goals.filter((g) => g.level !== "long" || g.milestones.length > 0),
     weekGroups: groupProgress(input.weekSoFar, input.targets),
