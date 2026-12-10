@@ -63,19 +63,29 @@ export async function extractBodyComp(env: LlmEnv, base64: string, mimeType: str
   if (!env.GEMINI_API_KEY) return { ok: false, error: "画像を読み取るGeminiのキーが設定されていません。" };
   const models = [...new Set([env.GEMINI_MODEL, ...GEMINI_FALLBACK_MODELS].filter((m): m is string => Boolean(m)))];
   let last = "読み取りに失敗しました。";
+  const deadline = Date.now() + 100_000;
   for (const model of models) {
-    let response: Response;
-    try {
-      response = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: PROMPT }, { inlineData: { mimeType, data: base64 } }] }],
-          generationConfig: { temperature: 0, maxOutputTokens: 4096, responseMimeType: "application/json" },
-        }),
-        signal: AbortSignal.timeout(60_000),
-      });
-    } catch {
+    if (Date.now() > deadline) break;
+    let response: Response | null = null;
+    // reading a table needs little thinking: ask for a short one first (some models refuse the setting, then it is sent without)
+    for (const thinking of [true, false]) {
+      try {
+        response = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: PROMPT }, { inlineData: { mimeType, data: base64 } }] }],
+            generationConfig: { temperature: 0, maxOutputTokens: 8192, responseMimeType: "application/json", ...(thinking ? { thinkingConfig: { thinkingLevel: "low" } } : {}) },
+          }),
+          signal: AbortSignal.timeout(35_000),
+        });
+      } catch {
+        response = null;
+        break;
+      }
+      if (response.status !== 400 || !thinking) break;
+    }
+    if (!response) {
       last = "Geminiが時間内に答えませんでした。";
       continue;
     }
