@@ -53,7 +53,7 @@ export type ExerciseSettings = Record<string, ExerciseSetting>;
 export const DEFAULT_REP_MIN = 8;
 export const DEFAULT_REP_MAX = 12;
 export const DEFAULT_INCREMENT_KG = 1;
-export const EXPECTED_GROUPS = ["胸", "背中", "肩", "脚", "二頭筋", "三頭筋"];
+export const EXPECTED_GROUPS = ["胸", "背中", "肩", "脚", "二頭筋", "三頭筋", "腹"];
 
 // ---------------------------------------------------------------- Workout store
 
@@ -248,7 +248,7 @@ export function groupOfExercise(name: string, category: string | null, overrides
   return byCategory ?? "その他";
 }
 
-const GROUP_WORDS = ["胸", "背中", "肩", "脚", "足", "二頭筋", "三頭筋"];
+const GROUP_WORDS = ["胸", "背中", "肩", "脚", "足", "二頭筋", "三頭筋", "腹"];
 const isGymName = (name: string): boolean => /ジム|体育館|gym/i.test(name);
 
 /**
@@ -456,7 +456,7 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
 // ---------------------------------------------------------------- Manual gym entries
 
 /** The body parts offered on the gym-log page. They match EXPECTED_GROUPS, so a logged session clears the "missing" warning. */
-export const MANUAL_GROUPS = [...EXPECTED_GROUPS, "腹", "その他"];
+export const MANUAL_GROUPS = [...EXPECTED_GROUPS, "その他"];
 
 export interface ParsedGymLines {
   exercises: StoredExercise[];
@@ -539,6 +539,9 @@ export function correctExercise(workouts: StoredWorkout[], exercise: string, set
 
 export type GroupTargets = Record<string, number>;
 export const DEFAULT_GROUP_TARGET_SETS = 12;
+/** Groups with their own default (the trunk needs fewer sets than the big muscles). */
+const DEFAULT_TARGET_BY_GROUP: Record<string, number> = { 腹: 10 };
+export const defaultTargetOf = (group: string): number => DEFAULT_TARGET_BY_GROUP[group] ?? DEFAULT_GROUP_TARGET_SETS;
 const TARGETS_KEY = "group:targets";
 
 export async function loadGroupTargets(kv: KvLike): Promise<GroupTargets> {
@@ -568,6 +571,7 @@ export const DEFAULT_PLACEMENT: GroupPlacement = {
   肩: { home: 1, gym: 0 },
   二頭筋: { home: 1, gym: 0 },
   三頭筋: { home: 1, gym: 0 },
+  腹: { home: 2, gym: 0 },
 };
 export const MAX_SESSIONS_PER_PLACE = 3;
 const PLACEMENT_KEY = "group:where";
@@ -610,7 +614,7 @@ export function groupProgress(weekWorkouts: StoredWorkout[], targets: GroupTarge
       if (!(workout.name.includes(group) || (group === "脚" && workout.name.includes("足")))) continue;
       for (const e of workout.exercises) sets += e.sets.length;
     }
-    const target = Number.isInteger(targets[group]) && targets[group]! > 0 ? targets[group]! : DEFAULT_GROUP_TARGET_SETS;
+    const target = Number.isInteger(targets[group]) && targets[group]! > 0 ? targets[group]! : defaultTargetOf(group);
     return { group, targetSets: target, setsSoFar: sets, remainingSets: Math.max(0, target - sets), percent: Math.round((sets / target) * 100) };
   });
 }
@@ -795,7 +799,7 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
   if (!gymDays.length) plan.notes.push("ジムの候補日がないため、ジムでの予定は入れていません。ジムの候補日は /report/plan で申告できます。");
   if (!homeDays.length && gymDays.length) plan.notes.push("ジム以外で筋トレできる日がないため、家での予定は、ジムの日にまとめています。");
 
-  const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : DEFAULT_GROUP_TARGET_SETS);
+  const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : defaultTargetOf(g));
   const groupsByDay = new Map<number, { group: string; targetSets: number; where: "gym" | "home" }[]>(chosen.map((d) => [d, []]));
   const load = (d: number): number => groupsByDay.get(d)!.reduce((n, g) => n + g.targetSets, 0);
   const pushDays: number[] = [];
@@ -812,7 +816,7 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
     for (const d of candidates) {
       if (mine.includes(d)) continue;
       let score = load(d);
-      if (group !== "脚" && pushDays.includes(d) !== isPush) score += 8; // keep push and pull groups on alternate days
+      if (group !== "脚" && group !== "腹" && pushDays.includes(d) !== isPush) score += 8; // keep push and pull groups on alternate days
       if (mine.some((m) => Math.abs(dayOffset(m) - dayOffset(d)) < 2)) score += 20; // 2 days of rest between sessions of a group
       score += dayOffset(d) / 100; // earlier day on a tie
       if (score < bestScore) {
@@ -826,7 +830,7 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
     return true;
   };
 
-  for (const group of ["脚", "胸", "背中", "肩", "二頭筋", "三頭筋"]) {
+  for (const group of ["脚", "胸", "背中", "肩", "二頭筋", "三頭筋", "腹"]) {
     const want = placementOf(placement, group);
     const total = want.home + want.gym;
     const total_sets = targetOf(group);
@@ -1448,7 +1452,7 @@ export interface LlmEnv {
   ANTHROPIC_MODEL?: string;
 }
 
-const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
+export const GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
 const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5";
 const LLM_TIMEOUT_MS = 60_000;
 
