@@ -469,6 +469,10 @@ async function handleBodyCompImage(ctx: Ctx, image: { fileId: string; mime: stri
   if (image.group) await takeTurn(ctx);
   try {
     await readBodyCompImage(ctx, image, token);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.replace(token, "").slice(0, 100) : "不明";
+    console.log({ event: "bodycomp_read", outcome: "error", message: reason });
+    await send(ctx, `読み取りの途中で止まりました（${reason}）。少し待って、もう一度送ってください。`).catch(() => undefined);
   } finally {
     if (image.group) await ctx.kv.put(BODYCOMP_LOCK, ":0", { expirationTtl: 60 });
   }
