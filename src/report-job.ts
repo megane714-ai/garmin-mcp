@@ -36,7 +36,7 @@ import {
   type BusyMap,
   type Slot,
   correctExercise,
-  DEFAULT_GROUP_TARGET_SETS,
+  defaultTargetOf,
   EXPECTED_GROUPS,
   loadGroupTargets,
   saveGroupTargets,
@@ -804,7 +804,7 @@ async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
   const rows = EXPECTED_GROUPS.map((g) => {
     const where = placementOf(placement, g);
     return `<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(g)}</b>
-<label>週のセット数<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? DEFAULT_GROUP_TARGET_SETS}"></label>
+<label>週のセット数<input name="t_${escapeHtml(g)}" type="number" min="1" max="40" inputmode="numeric" value="${targets[g] ?? defaultTargetOf(g)}"></label>
 <label>家（時計で）で、週に${select(`h_${escapeHtml(g)}`, where.home)}</label>
 <label>ジムで、週に${select(`y_${escapeHtml(g)}`, where.gym)}</label></div>`;
   }).join("");
@@ -1021,7 +1021,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     const next: GroupTargets = {};
     for (const g of EXPECTED_GROUPS) {
       const n = Number(form.get(`t_${g}`));
-      if (Number.isInteger(n) && n >= 1 && n <= 40 && n !== DEFAULT_GROUP_TARGET_SETS) next[g] = n;
+      if (Number.isInteger(n) && n >= 1 && n <= 40 && n !== defaultTargetOf(g)) next[g] = n;
     }
     await saveGroupTargets(kv, next);
     const nextPlacement: GroupPlacement = {};
