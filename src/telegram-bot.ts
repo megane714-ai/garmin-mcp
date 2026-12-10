@@ -45,11 +45,15 @@ import {
 } from "./weekly-report";
 import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
+import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
+import { describeRead, evaluateBodyComp, extractBodyComp, loadBodyComps, normalizeBodyComp, saveBodyComp, type BodyComp } from "./bodycomp";
 
 export interface BotEnv {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
   MCP_ADMIN_PASSWORD?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
 }
 export type TgResult = { ok: boolean; result?: unknown; description?: string };
 export type TgCall = (method: string, body: Record<string, unknown>) => Promise<TgResult>;
@@ -61,6 +65,8 @@ const ORIGIN_KEY = "tg:origin";
 const PENDING_KEY = "tg:pending";
 const UNCLASSIFIED_KEY = "tg:unclassified";
 const UNDO_KEY = "tg:undo";
+const BODYCOMP_KEY = "tg:bodycomp";
+const LAST_UPDATE_KEY = "tg:last-update-id";
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
 const GROUP_CHOICES = MANUAL_GROUPS; // 胸 背中 肩 脚 二頭筋 三頭筋 腹 その他
@@ -103,6 +109,7 @@ export async function registerWebhook(env: BotEnv, kv: KvLike, origin: string, c
       { command: "parts", description: "種目の部位を選ぶ" },
       { command: "plan", description: "来週の予定を変える" },
       { command: "goals", description: "目標を見る・今週の目標を作る" },
+      { command: "body", description: "体組成の評価を見る" },
       { command: "links", description: "設定ページのリンク" },
       { command: "undo", description: "直前のジム記録を取り消す" },
     ],
@@ -148,6 +155,7 @@ const MENU_TEXT = `健康管理ボットです。ボタンか、次の言葉を�
 ・部位：部位が決まっていない種目を選ぶ
 ・予定：来週の予定を変える
 ・目標：いまの目標を見る／今週の短期目標を作る
+・体組成：体組成計の用紙の写真を送ると、数値を読み取って評価します（「ファイルとして」送ると、より正確です）。「体組成」と送ると、前回の評価を見られます
 ・設定：設定ページのリンク
 ・取消：直前のジム記録を取り消す`;
 
@@ -172,6 +180,7 @@ interface Ctx {
   call: TgCall;
   now: Date;
   chatId: string;
+  fetchImpl: typeof fetch;
 }
 
 const send = (ctx: Ctx, text: string, markup?: Markup): Promise<TgResult> =>
@@ -399,6 +408,71 @@ async function makeShortGoal(ctx: Ctx): Promise<void> {
   await send(ctx, `✅ 短期目標を設定しました。\n${goal.title}\n${goal.startDate}〜${goal.endDate}\n${goal.details ?? ""}`);
 }
 
+// ---------------------------------------------------------------- Body composition sheet (photo)
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+/** The id and type of the image in a message (a photo, or an image sent as a file), or null. */
+export function imageOf(message: Json): { fileId: string; mime: string } | null {
+  const photo = message.photo;
+  if (Array.isArray(photo) && photo.length) {
+    const biggest = photo[photo.length - 1] as Json;
+    if (typeof biggest.file_id === "string") return { fileId: biggest.file_id, mime: "image/jpeg" };
+  }
+  const doc = message.document as Json | undefined;
+  if (doc && typeof doc.file_id === "string" && typeof doc.mime_type === "string" && doc.mime_type.startsWith("image/")) return { fileId: doc.file_id, mime: doc.mime_type };
+  return null;
+}
+
+async function handleBodyCompImage(ctx: Ctx, image: { fileId: string; mime: string }): Promise<void> {
+  const token = ctx.env.TELEGRAM_BOT_TOKEN ?? "";
+  await send(ctx, "体組成の用紙を読み取っています。30秒ほどかかります。");
+  const meta = await ctx.call("getFile", { file_id: image.fileId });
+  const path = (meta.result as Json | undefined)?.file_path;
+  if (!meta.ok || typeof path !== "string") return void (await send(ctx, "写真を受け取れませんでした。もう一度、送ってください。"));
+  const file = await ctx.fetchImpl(`https://api.telegram.org/file/bot${token}/${path}`, { signal: AbortSignal.timeout(20_000) });
+  if (!file.ok) return void (await send(ctx, "写真を受け取れませんでした。もう一度、送ってください。"));
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length > 15 * 1024 * 1024) return void (await send(ctx, "写真が大きすぎます。"));
+  const read = await extractBodyComp(ctx.env, toBase64(bytes), image.mime, ctx.fetchImpl);
+  if (!read.ok) return void (await send(ctx, `${read.error}\n明るい場所で、用紙全体が写るように撮り直して、もう一度送ってください（「ファイルとして」送ると、より正確です）。`));
+  const { record, problems } = normalizeBodyComp(read.raw, japanTime(ctx.now).date);
+  if (!record) return void (await send(ctx, `用紙の数値を、読み取りきれませんでした。\n・${problems.join("\n・")}\n撮り直して、もう一度送ってください。`));
+  await ctx.kv.put(BODYCOMP_KEY, JSON.stringify(record), { expirationTtl: 86400 });
+  const warn = problems.length ? `\n\n⚠️ 読み間違いの可能性があります：\n・${problems.join("\n・")}` : "";
+  await send(ctx, `次の数値を読み取りました。用紙と合っていますか？\n${describeRead(record)}${warn}`, {
+    inline_keyboard: [[{ text: "この内容で保存する", callback_data: "bc:save" }, { text: "破棄する", callback_data: "bc:drop" }]],
+  });
+}
+
+async function saveBodyCompFromPending(ctx: Ctx): Promise<string | null> {
+  const raw = await ctx.kv.get(BODYCOMP_KEY);
+  if (!raw) return null;
+  const record = JSON.parse(raw) as BodyComp;
+  const all = await saveBodyComp(ctx.kv, record);
+  await ctx.kv.put(BODYCOMP_KEY, "", { expirationTtl: 60 });
+  const index = all.findIndex((r) => r.date === record.date);
+  const previous = index > 0 ? all[index - 1]! : null;
+  const today = japanTime(ctx.now).date;
+  const sessions = weeklySessions(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today);
+  if (index === all.length - 1) await addGoalSuggestion(ctx.kv, today, longGoalFromBodyComp(record, today, sessions));
+  return evaluateBodyComp(record, previous);
+}
+
+async function showBodyComp(ctx: Ctx): Promise<void> {
+  const all = await loadBodyComps(ctx.kv);
+  const latest = all[all.length - 1];
+  if (!latest) {
+    await send(ctx, "体組成の測定結果が、まだ登録されていません。体組成計の用紙の写真を送ってください（「ファイルとして」送ると、より正確です）。");
+    return;
+  }
+  await send(ctx, evaluateBodyComp(latest, all.length > 1 ? all[all.length - 2]! : null));
+}
+
 // ---------------------------------------------------------------- Links
 
 const LINKS: [string, string][] = [
@@ -429,6 +503,7 @@ const COMMANDS: [RegExp, (ctx: Ctx) => Promise<void>][] = [
   [/^\/?(parts)(@\w+)?$|^部位$/i, showUnclassified],
   [/^\/?(plan)(@\w+)?$|^予定$/i, showPlanEditor],
   [/^\/?(goals)(@\w+)?$|^目標$/i, showGoals],
+  [/^\/?(body)(@\w+)?$|^体組成$/i, showBodyComp],
   [/^\/?(links)(@\w+)?$|^(設定|ページ|リンク)$/i, showLinks],
   [/^\/?(undo)(@\w+)?$|^(取消|取り消し|取消し)$/i, undoLastGymLog],
 ];
@@ -461,6 +536,20 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
     if (part[1] === "plan") return showPlanEditor(ctx);
     if (part[1] === "links") return showLinks(ctx);
     if (part[1] === "short") return makeShortGoal(ctx);
+    return;
+  }
+  if (part[0] === "bc") {
+    if (part[1] === "drop") {
+      await ctx.kv.put(BODYCOMP_KEY, "", { expirationTtl: 60 });
+      await answer("破棄しました");
+      return editDone(ctx, query, "破棄しました。もう一度、写真を送ってください。");
+    }
+    const text = await saveBodyCompFromPending(ctx);
+    if (!text) return void (await answer("もう一度、写真を送ってください"));
+    await answer("保存しました");
+    await editDone(ctx, query, "✅ 体組成の測定結果を保存しました。");
+    await send(ctx, text);
+    await send(ctx, "測定結果をもとに、長期目標の案を作りました。", { inline_keyboard: [[{ text: "提案を見る", callback_data: "cmd:suggest" }]] });
     return;
   }
   if (part[0] === "sg" || part[0] === "sx") {
@@ -523,20 +612,22 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
 }
 
 /** Handles one update from Telegram. Anything not from the configured chat is ignored. */
-export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: TgCall, now = new Date(), hooks?: BotHooks): Promise<void> {
+export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: TgCall, now = new Date(), hooks?: BotHooks, fetchImpl: typeof fetch = fetch): Promise<void> {
   const query = update.callback_query as Json | undefined;
   const message = (update.message as Json | undefined) ?? (query?.message as Json | undefined);
   const chat = message?.chat as Json | undefined;
   const chatId = chat?.id !== undefined ? String(chat.id) : "";
   if (!chatId || chatId !== String(env.TELEGRAM_CHAT_ID ?? "")) return;
-  const ctx: Ctx = { env, kv, call, now, chatId, hooks };
+  const ctx: Ctx = { env, kv, call, now, chatId, hooks, fetchImpl };
   if (query) return handleCallback(ctx, query);
+  const image = update.message ? imageOf(update.message as Json) : null;
+  if (image) return handleBodyCompImage(ctx, image);
   const text = (update.message as Json | undefined)?.text;
   if (typeof text === "string" && text.trim()) await handleMessage(ctx, text.slice(0, 2000));
 }
 
 /** POST /telegram/webhook. Always answers 200 once the secret is right, so Telegram does not resend the same update. */
-export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: KvLike, call?: TgCall, now = new Date(), hooks?: BotHooks): Promise<Response> {
+export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: KvLike, call?: TgCall, now = new Date(), hooks?: BotHooks, fetchImpl: typeof fetch = fetch): Promise<Response> {
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
   if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID || !env.MCP_ADMIN_PASSWORD) return new Response("not configured", { status: 503 });
   const given = request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
@@ -546,7 +637,14 @@ export async function handleTelegramWebhook(request: Request, env: BotEnv, kv: K
   if (diff !== 0) return new Response("forbidden", { status: 403 });
   try {
     const update = (await request.json()) as Json;
-    await handleUpdate(update, env, kv, call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, hooks);
+    // Telegram sends an update again when the answer is slow (reading a photo takes a while): skip one that was already taken
+    const id = typeof update.update_id === "number" ? update.update_id : null;
+    if (id !== null) {
+      const last = Number((await kv.get(LAST_UPDATE_KEY)) ?? "0");
+      if (id <= last) return new Response("ok", { status: 200 });
+      await kv.put(LAST_UPDATE_KEY, String(id), { expirationTtl: 7 * 86400 });
+    }
+    await handleUpdate(update, env, kv, call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, hooks, fetchImpl);
   } catch (error) {
     console.log({ event: "telegram_webhook", outcome: "error", message: error instanceof Error ? error.message.slice(0, 120) : "unknown" });
   }
