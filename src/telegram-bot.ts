@@ -65,7 +65,8 @@ const ORIGIN_KEY = "tg:origin";
 const PENDING_KEY = "tg:pending";
 const UNCLASSIFIED_KEY = "tg:unclassified";
 const UNDO_KEY = "tg:undo";
-const BODYCOMP_KEY = "tg:bodycomp";
+const BODYCOMP_KEY = "tg:bodycomp"; // + ":" + date: one waiting record per measurement date
+const BODYCOMP_LOCK = "tg:bodycomp-lock";
 const LAST_UPDATE_KEY = "tg:last-update-id";
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
@@ -417,7 +418,13 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 /** The id and type of the image in a message (a photo, or an image sent as a file), or null. */
-export function imageOf(message: Json): { fileId: string; mime: string } | null {
+export function imageOf(message: Json): { fileId: string; mime: string; group?: string } | null {
+  const group = typeof message.media_group_id === "string" ? message.media_group_id : undefined;
+  const found = rawImageOf(message);
+  return found ? { ...found, group } : null;
+}
+
+function rawImageOf(message: Json): { fileId: string; mime: string } | null {
   const photo = message.photo;
   if (Array.isArray(photo) && photo.length) {
     const biggest = photo[photo.length - 1] as Json;
@@ -428,9 +435,46 @@ export function imageOf(message: Json): { fileId: string; mime: string } | null 
   return null;
 }
 
-async function handleBodyCompImage(ctx: Ctx, image: { fileId: string; mime: string }): Promise<void> {
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Photos sent together arrive as separate updates at the same moment. Read one at a time, so the AI is not flooded. */
+async function takeTurn(ctx: Ctx): Promise<void> {
+  const deadline = Date.now() + 100_000;
+  const mine = Math.random().toString(36).slice(2);
+  while (Date.now() < deadline) {
+    const [token, until] = ((await ctx.kv.get(BODYCOMP_LOCK)) ?? "").split(":");
+    if (!token || Number(until) < Date.now()) {
+      await ctx.kv.put(BODYCOMP_LOCK, `${mine}:${Date.now() + 70_000}`, { expirationTtl: 120 });
+      await sleep(400 + Math.floor(Math.random() * 600));
+      if (((await ctx.kv.get(BODYCOMP_LOCK)) ?? "").startsWith(`${mine}:`)) return; // nobody wrote after us: our turn
+    }
+    await sleep(2500 + Math.floor(Math.random() * 1500));
+  }
+}
+
+async function handleBodyCompImage(ctx: Ctx, image: { fileId: string; mime: string; group?: string }): Promise<void> {
   const token = ctx.env.TELEGRAM_BOT_TOKEN ?? "";
-  await send(ctx, "体組成の用紙を読み取っています。30秒ほどかかります。");
+  let announce = true;
+  if (image.group) {
+    const key = `tg:mg:${image.group}`;
+    const mine = Math.random().toString(36).slice(2);
+    announce = !(await ctx.kv.get(key));
+    if (announce) {
+      await ctx.kv.put(key, mine, { expirationTtl: 3600 });
+      await sleep(300 + Math.floor(Math.random() * 500));
+      announce = (await ctx.kv.get(key)) === mine; // photos sent together reach us at once: only the last writer announces
+    }
+  }
+  if (announce) await send(ctx, image.group ? "写真を1枚ずつ順番に読み取ります。1枚あたり30秒ほどかかります。" : "体組成の用紙を読み取っています。30秒ほどかかります。");
+  if (image.group) await takeTurn(ctx);
+  try {
+    await readBodyCompImage(ctx, image, token);
+  } finally {
+    if (image.group) await ctx.kv.put(BODYCOMP_LOCK, ":0", { expirationTtl: 60 });
+  }
+}
+
+async function readBodyCompImage(ctx: Ctx, image: { fileId: string; mime: string }, token: string): Promise<void> {
   const meta = await ctx.call("getFile", { file_id: image.fileId });
   const path = (meta.result as Json | undefined)?.file_path;
   if (!meta.ok || typeof path !== "string") return void (await send(ctx, "写真を受け取れませんでした。もう一度、送ってください。"));
@@ -442,19 +486,19 @@ async function handleBodyCompImage(ctx: Ctx, image: { fileId: string; mime: stri
   if (!read.ok) return void (await send(ctx, `${read.error}\n明るい場所で、用紙全体が写るように撮り直して、もう一度送ってください（「ファイルとして」送ると、より正確です）。`));
   const { record, problems } = normalizeBodyComp(read.raw, japanTime(ctx.now).date);
   if (!record) return void (await send(ctx, `用紙の数値を、読み取りきれませんでした。\n・${problems.join("\n・")}\n撮り直して、もう一度送ってください。`));
-  await ctx.kv.put(BODYCOMP_KEY, JSON.stringify(record), { expirationTtl: 86400 });
+  await ctx.kv.put(`${BODYCOMP_KEY}:${record.date}`, JSON.stringify(record), { expirationTtl: 86400 });
   const warn = problems.length ? `\n\n⚠️ 読み間違いの可能性があります：\n・${problems.join("\n・")}` : "";
-  await send(ctx, `次の数値を読み取りました。用紙と合っていますか？\n${describeRead(record)}${warn}`, {
-    inline_keyboard: [[{ text: "この内容で保存する", callback_data: "bc:save" }, { text: "破棄する", callback_data: "bc:drop" }]],
+  await send(ctx, `${record.date} の測定を読み取りました。用紙と合っていますか？\n${describeRead(record)}${warn}`, {
+    inline_keyboard: [[{ text: "この内容で保存する", callback_data: `bc:save:${record.date}` }, { text: "破棄する", callback_data: `bc:drop:${record.date}` }]],
   });
 }
 
-async function saveBodyCompFromPending(ctx: Ctx): Promise<string | null> {
-  const raw = await ctx.kv.get(BODYCOMP_KEY);
+async function saveBodyCompFromPending(ctx: Ctx, date: string): Promise<string | null> {
+  const raw = await ctx.kv.get(`${BODYCOMP_KEY}:${date}`);
   if (!raw) return null;
   const record = JSON.parse(raw) as BodyComp;
   const all = await saveBodyComp(ctx.kv, record);
-  await ctx.kv.put(BODYCOMP_KEY, "", { expirationTtl: 60 });
+  await ctx.kv.put(`${BODYCOMP_KEY}:${date}`, "", { expirationTtl: 60 });
   const index = all.findIndex((r) => r.date === record.date);
   const previous = index > 0 ? all[index - 1]! : null;
   const today = japanTime(ctx.now).date;
@@ -540,14 +584,14 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
   }
   if (part[0] === "bc") {
     if (part[1] === "drop") {
-      await ctx.kv.put(BODYCOMP_KEY, "", { expirationTtl: 60 });
+      await ctx.kv.put(`${BODYCOMP_KEY}:${part[2] ?? ""}`, "", { expirationTtl: 60 });
       await answer("破棄しました");
       return editDone(ctx, query, "破棄しました。もう一度、写真を送ってください。");
     }
-    const text = await saveBodyCompFromPending(ctx);
+    const text = await saveBodyCompFromPending(ctx, part[2] ?? "");
     if (!text) return void (await answer("もう一度、写真を送ってください"));
     await answer("保存しました");
-    await editDone(ctx, query, "✅ 体組成の測定結果を保存しました。");
+    await editDone(ctx, query, `✅ ${part[2] ?? ""} の体組成の測定結果を保存しました。`);
     await send(ctx, text);
     await send(ctx, "測定結果をもとに、長期目標の案を作りました。", { inline_keyboard: [[{ text: "提案を見る", callback_data: "cmd:suggest" }]] });
     return;
