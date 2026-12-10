@@ -4,9 +4,10 @@
  *  - long / mid / short goals (a short goal is set automatically; mid and long wait for one tap on /report/suggest).
  * The rules are fixed; the AI does not decide any number.
  */
+import { ABS_VISIBLE_PERCENT, bodyCompReminder, distanceToBodyFat, loadBodyComps, type BodyComp } from "./bodycomp";
 import {
   EXPECTED_GROUPS,
-  DEFAULT_GROUP_TARGET_SETS,
+  defaultTargetOf,
   groupProgress,
   loadGoals,
   loadGroupTargets,
@@ -55,6 +56,8 @@ export interface Suggestions {
   notes: string[];
   /** Exercises that need a muscle group chosen by hand. */
   unclassified: string[];
+  /** Things to do by hand later, e.g. a new body composition measurement. */
+  reminders?: string[];
 }
 
 const KEY = "suggest:latest";
@@ -81,7 +84,7 @@ export function suggestTargets(all: StoredWorkout[], today: string, targets: Gro
   const sets = weeklySetsByGroup(all, today);
   for (const group of EXPECTED_GROUPS) {
     const s = sets[group]!;
-    const t = Number.isInteger(targets[group]) && targets[group]! > 0 ? targets[group]! : DEFAULT_GROUP_TARGET_SETS;
+    const t = Number.isInteger(targets[group]) && targets[group]! > 0 ? targets[group]! : defaultTargetOf(group);
     if (s.every((n) => n === 0)) {
       notes.push(`${group}は、この4週間の記録がないため、目標セット数の提案はできません（ジムの記録は /report/log で入力できます）。`);
       continue;
@@ -110,7 +113,7 @@ export function suggestGoals(opts: {
   const start = nextMondayAfter(today);
   const out: GoalSuggestion[] = [];
   const sessions = Math.max(2, Math.min(6, Math.round(opts.sessionsPerWeek) || 4));
-  const targetLine = EXPECTED_GROUPS.map((g) => `${g}${Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g] : DEFAULT_GROUP_TARGET_SETS}`).join("・");
+  const targetLine = EXPECTED_GROUPS.map((g) => `${g}${Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g] : defaultTargetOf(g)}`).join("・");
 
   // a short goal is replaced only when it has ended or ends within a day or two, so a goal the person set for this week is never overwritten midweek
   if (!hasActive(goals.short, shiftDate(today, 2))) {
@@ -165,7 +168,10 @@ export async function makeSuggestions(kv: KvLike, all: StoredWorkout[], today: s
   const [targets, goals] = [await loadGroupTargets(kv), await loadGoals(kv)];
   const { items, notes } = suggestTargets(all, today, targets);
   const weeks = weeklySessions(all, today);
-  const proposed = suggestGoals({ today, goals, targets, sessionsPerWeek: weeks, body });
+  const bodyRecords = await loadBodyComps(kv);
+  const latestRecord = bodyRecords[bodyRecords.length - 1];
+  // with a high-accuracy measurement, the long goal comes from it (the home scale reads differently)
+  const proposed = suggestGoals({ today, goals, targets, sessionsPerWeek: weeks, body }).map((g) => (g.level === "long" && latestRecord ? longGoalFromBodyComp(latestRecord, today, weeks) : g));
   let autoSetShort = false;
   const pending: GoalSuggestion[] = [];
   for (const g of proposed) {
@@ -174,7 +180,7 @@ export async function makeSuggestions(kv: KvLike, all: StoredWorkout[], today: s
       autoSetShort = true;
     } else pending.push(g);
   }
-  const result: Suggestions = { madeOn: today, targets: items, goals: pending, autoSetShort, notes, unclassified: unclassifiedExercises(all, today) };
+  const result: Suggestions = { madeOn: today, targets: items, goals: pending, autoSetShort, notes, unclassified: unclassifiedExercises(all, today), reminders: [bodyCompReminder(await loadBodyComps(kv), today)].filter((x): x is string => Boolean(x)) };
   await kv.put(KEY, JSON.stringify(result));
   return result;
 }
@@ -198,7 +204,7 @@ export async function applyTargetSuggestions(kv: KvLike, groups: string[]): Prom
   let n = 0;
   for (const item of s.targets) {
     if (!groups.includes(item.group)) continue;
-    if (item.to === DEFAULT_GROUP_TARGET_SETS) delete targets[item.group];
+    if (item.to === defaultTargetOf(item.group)) delete targets[item.group];
     else targets[item.group] = item.to;
     n += 1;
   }
@@ -232,6 +238,32 @@ export async function resetShortGoal(kv: KvLike, all: StoredWorkout[], today: st
   return goal;
 }
 
+/** The 6-month goal worked out from a high-accuracy body composition: body fat down to the "abs show" range while the muscle grows a little. */
+export function longGoalFromBodyComp(record: BodyComp, today: string, sessionsPerWeek: number): GoalSuggestion {
+  const start = nextMondayAfter(today);
+  const toVisible = distanceToBodyFat({ ...record, leanMassKg: record.leanMassKg + 1 }, ABS_VISIBLE_PERCENT);
+  const target = toVisible.targetWeightKg;
+  const sessions = Math.max(2, Math.min(6, Math.round(sessionsPerWeek) || 4));
+  return {
+    level: "long",
+    reason: `${record.date.replace(/-/g, "/")}の測定（体重${record.weightKg}kg・体脂肪率${record.bodyFatPercent}%・除脂肪量${record.leanMassKg}kg）から。除脂肪量を1kg増やし、体脂肪率${ABS_VISIBLE_PERCENT}%にすると、体重は約${target}kgです。`,
+    goal: {
+      title: `6か月：体脂肪率${ABS_VISIBLE_PERCENT}%前後まで下げ、筋肉を増やす`,
+      details: `体重の目安は約${target}kg（脂肪を約${Math.round(Math.max(0, record.fatMassKg - (target - record.leanMassKg - 1)) * 10) / 10}kg減らし、筋肉を保ちながら少し増やす）。体脂肪率は、高精度の体組成計の測定で確認します（家の体重計とは、値がずれます）。腹筋が見える目安は${ABS_VISIBLE_PERCENT}%、割れ目がはっきりするのは12%前後です。`,
+      startDate: start,
+      endDate: shiftDate(start, 181),
+      targetWeightKg: target,
+      sessionsPerWeek: sessions,
+    },
+  };
+}
+
+/** Puts one goal proposal into the stored proposals (replacing one of the same level) so it can be adopted with a button. */
+export async function addGoalSuggestion(kv: KvLike, today: string, suggestion: GoalSuggestion): Promise<void> {
+  const current: Suggestions = (await loadSuggestions(kv)) ?? { madeOn: today, targets: [], goals: [], autoSetShort: false, notes: [], unclassified: [], reminders: [] };
+  await kv.put(KEY, JSON.stringify({ ...current, goals: [...current.goals.filter((g) => g.level !== suggestion.level), suggestion] }));
+}
+
 /** Removes one proposal without adopting it ("見送り"). It may come back in a later week if it still applies. */
 export async function dismissSuggestion(kv: KvLike, kind: "target" | "goal", key: string): Promise<boolean> {
   const s = await loadSuggestions(kv);
@@ -250,7 +282,7 @@ export function renderSuggestions(s: Suggestions | null): string {
   for (const t of s.targets) lines.push(`・${t.group}の週セット数：${t.from}→${t.to}（${t.reason}）`);
   for (const g of s.goals) lines.push(`・${LEVEL_LABEL[g.level]}目標の案「${g.goal.title}」（${g.goal.startDate.slice(5).replace("-", "/")}〜${g.goal.endDate.slice(5).replace("-", "/")}）`);
   if (s.autoSetShort) lines.push("・短期目標は、来週分を自動で設定しました。");
-  const todo = (s.unclassified ?? []).map((n) => `・種目「${n}」の部位が、まだ決まっていません。`);
+  const todo = [...(s.unclassified ?? []).map((n) => `・種目「${n}」の部位が、まだ決まっていません。`), ...(s.reminders ?? [])];
   if (!lines.length && !todo.length) return "";
   const out: string[] = [];
   if (lines.length) out.push("■AIからの提案", ...lines);
