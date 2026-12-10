@@ -666,7 +666,8 @@ export async function handleUpdate(update: Json, env: BotEnv, kv: KvLike, call: 
   const chat = message?.chat as Json | undefined;
   const chatId = chat?.id !== undefined ? String(chat.id) : "";
   if (!chatId || chatId !== String(env.TELEGRAM_CHAT_ID ?? "")) return;
-  const ctx: Ctx = { env, kv, call, now, chatId, hooks, fetchImpl };
+  // called as a plain function: Workers refuse `fetch` when it is called as a method of another object (Illegal invocation)
+  const ctx: Ctx = { env, kv, call, now, chatId, hooks, fetchImpl: (input, init) => fetchImpl(input, init) };
   if (query) return handleCallback(ctx, query);
   const image = update.message ? imageOf(update.message as Json) : null;
   if (image) return handleBodyCompImage(ctx, image);
