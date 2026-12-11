@@ -36,6 +36,11 @@ import {
   SLOT_LABEL,
   SLOTS,
   EXPECTED_GROUPS,
+  adviseExercises,
+  loadExerciseSettings,
+  saveExerciseSettings,
+  type ExerciseAdvice,
+  type ExerciseSettings,
   type BusyMap,
   type KvLike,
   type ReportFacts,
@@ -111,6 +116,7 @@ export async function registerWebhook(env: BotEnv, kv: KvLike, origin: string, c
       { command: "plan", description: "来週の予定を変える" },
       { command: "goals", description: "目標を見る・今週の目標を作る" },
       { command: "body", description: "体組成の評価を見る" },
+      { command: "ask", description: "種目の確認（レストポーズ・上限重量）" },
       { command: "links", description: "設定ページのリンク" },
       { command: "undo", description: "直前のジム記録を取り消す" },
     ],
@@ -157,6 +163,7 @@ const MENU_TEXT = `健康管理ボットです。ボタンか、次の言葉を�
 ・予定：来週の予定を変える
 ・目標：いまの目標を見る／今週の短期目標を作る
 ・体組成：体組成計の用紙の写真を送ると、数値を読み取って評価します（「ファイルとして」送ると、より正確です）。「体組成」と送ると、前回の評価を見られます
+・種目：レストポーズの有無や、マシンの重量の上限を確認する（レポートのあとに、自動でも聞きます）
 ・設定：設定ページのリンク
 ・取消：直前のジム記録を取り消す`;
 
@@ -164,7 +171,8 @@ function menuMarkup(): Markup {
   return {
     inline_keyboard: [
       [{ text: "提案を見る", callback_data: "cmd:suggest" }, { text: "部位を選ぶ", callback_data: "cmd:parts" }],
-      [{ text: "来週の予定を変える", callback_data: "cmd:plan" }, { text: "設定ページ", callback_data: "cmd:links" }],
+      [{ text: "来週の予定を変える", callback_data: "cmd:plan" }, { text: "種目の確認", callback_data: "cmd:ask" }],
+      [{ text: "設定ページ", callback_data: "cmd:links" }],
     ],
   };
 }
@@ -411,6 +419,134 @@ async function makeShortGoal(ctx: Ctx): Promise<void> {
   await send(ctx, `✅ 短期目標を設定しました。\n${goal.title}\n${goal.startDate}〜${goal.endDate}\n${goal.details ?? ""}`);
 }
 
+// ---------------------------------------------------------------- Questions about exercises (rest-pause, machine limit)
+
+const ASK_KEY = "tg:ask";
+const MAX_QUESTIONS_PER_RUN = 3;
+
+/** Short stable code for an exercise name (callback data is limited to 64 bytes). */
+function nameCode(name: string): string {
+  let h = 2166136261;
+  for (const ch of name) h = Math.imul(h ^ ch.codePointAt(0)!, 16777619) >>> 0;
+  return h.toString(36);
+}
+
+async function rememberNames(kv: KvLike, names: string[]): Promise<void> {
+  let map: Record<string, string> = {};
+  try {
+    map = JSON.parse((await kv.get(ASK_KEY)) ?? "{}") as Record<string, string>;
+  } catch {
+    map = {};
+  }
+  for (const n of names) map[nameCode(n)] = n;
+  const keep = Object.entries(map).slice(-80);
+  await kv.put(ASK_KEY, JSON.stringify(Object.fromEntries(keep)), { expirationTtl: 30 * 86400 });
+}
+
+interface ExerciseState {
+  advice: ExerciseAdvice[];
+  settings: ExerciseSettings;
+  machineLike: Set<string>;
+}
+
+async function exerciseState(kv: KvLike, today: string): Promise<ExerciseState> {
+  const workouts = await loadWorkoutsNamed(kv, shiftDate(today, -21));
+  const settings = await loadExerciseSettings(kv);
+  const machineLike = new Set<string>();
+  for (const w of workouts) if (w.source === "manual" || w.venue === "gym") for (const e of w.exercises) machineLike.add(e.exercise);
+  return { advice: adviseExercises(workouts, settings), settings, machineLike };
+}
+
+/** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
+function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): "rp" | "mx" | null {
+  if (a.lastDate < shiftDate(today, -7)) return null;
+  const setting = state.settings[a.exercise] ?? {};
+  if (!setting.rpAsked && setting.style === undefined) return "rp";
+  if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
+  return null;
+}
+
+async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number> {
+  const today = japanTime(ctx.now).date;
+  const state = await exerciseState(ctx.kv, today);
+  const list = state.advice.filter((a) => !only || a.exercise === only).sort((a, b) => b.lastDate.localeCompare(a.lastDate));
+  let asked = 0;
+  for (const a of list) {
+    if (asked >= MAX_QUESTIONS_PER_RUN) break;
+    const q = questionFor(a, state, today);
+    if (!q) continue;
+    // a question nobody answered is not repeated in every report: once in 3 days (the 種目 command asks anyway)
+    const askedKey = `tg:asked:${nameCode(a.exercise)}:${q}`;
+    const last = (await ctx.kv.get(askedKey)) ?? "";
+    if (!force && last && last >= shiftDate(today, -3)) continue;
+    await ctx.kv.put(askedKey, today, { expirationTtl: 10 * 86400 });
+    await rememberNames(ctx.kv, [a.exercise]);
+    const code = nameCode(a.exercise);
+    if (q === "rp") {
+      await send(ctx, `「${a.exercise}」（${a.lastDate.slice(5).replace("-", "/")}：${a.lastSets}）\nレストポーズ（短い小休止を挟んで、続けて回数を重ねること）を使いましたか？\n使う種目は、重量アップを提案しません。`, {
+        inline_keyboard: [[{ text: "使った", callback_data: `ex:rp:${code}:1` }, { text: "使っていない", callback_data: `ex:rp:${code}:0` }]],
+      });
+    } else {
+      await send(ctx, `「${a.exercise}」は、${a.currentWeightKg}kgで全セットが上限の${a.repRange[1]}回に届きました。\nこのまま重量アップを提案する前に確認します。マシンの重量は、まだ上げられますか？`, {
+        inline_keyboard: [[{ text: "まだ上げられる", callback_data: `ex:mx:${code}:0` }, { text: `上限です（${a.currentWeightKg}kg）`, callback_data: `ex:mx:${code}:1` }]],
+      });
+    }
+    asked += 1;
+  }
+  return asked;
+}
+
+async function askNow(ctx: Ctx): Promise<void> {
+  if (!(await askAbout(ctx, undefined, true))) await send(ctx, "いま確認したい種目は、ありません。");
+}
+
+/** After a report is sent: asks about the exercises that need an answer (at most 3), so no settings page has to be opened. */
+export async function askExerciseQuestions(env: BotEnv, kv: KvLike, now: Date, call?: TgCall): Promise<number> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return 0;
+  const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
+  try {
+    return await askAbout(ctx);
+  } catch {
+    return 0;
+  }
+}
+
+async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answer: (t?: string) => Promise<TgResult>): Promise<void> {
+  let names: Record<string, string> = {};
+  try {
+    names = JSON.parse((await ctx.kv.get(ASK_KEY)) ?? "{}") as Record<string, string>;
+  } catch {
+    names = {};
+  }
+  const name = names[part[2] ?? ""];
+  const today = japanTime(ctx.now).date;
+  if (!name) return void (await answer("もう一度、「種目」と送ってください"));
+  const state = await exerciseState(ctx.kv, today);
+  const advice = state.advice.find((a) => a.exercise === name);
+  const current = { ...(state.settings[name] ?? {}) };
+  let done: string;
+  if (part[1] === "rp") {
+    current.rpAsked = true;
+    if (part[3] === "1") current.style = "restpause";
+    else delete current.style;
+    done = part[3] === "1" ? `✅「${name}」は、レストポーズ使用として記録しました。重量アップは提案しません。` : `✅「${name}」は、ストレートセットとして記録しました。`;
+  } else {
+    const weight = advice?.currentWeightKg ?? null;
+    if (weight === null) return void (await answer("重量が見つかりませんでした"));
+    if (part[3] === "1") {
+      current.maxWeightKg = weight;
+      done = `✅「${name}」は、${weight}kgをマシンの上限として記録しました。この重量では、重量アップを提案しません。`;
+    } else {
+      current.maxCheckedKg = weight;
+      done = `✅「${name}」は、まだ上げられる、として記録しました。${weight}kgより重くなるまで、確認しません。`;
+    }
+  }
+  await saveExerciseSettings(ctx.kv, { ...state.settings, [name]: current });
+  await answer("記録しました");
+  await editDone(ctx, query, done);
+  if (part[1] === "rp") await askAbout(ctx, name, true); // the next question for the same exercise, if any
+}
+
 // ---------------------------------------------------------------- Body composition sheet (photo)
 
 function toBase64(bytes: Uint8Array): string {
@@ -554,6 +690,7 @@ const COMMANDS: [RegExp, (ctx: Ctx) => Promise<void>][] = [
   [/^\/?(plan)(@\w+)?$|^予定$/i, showPlanEditor],
   [/^\/?(goals)(@\w+)?$|^目標$/i, showGoals],
   [/^\/?(body)(@\w+)?$|^体組成$/i, showBodyComp],
+  [/^\/?(ask)(@\w+)?$|^種目$/i, askNow],
   [/^\/?(links)(@\w+)?$|^(設定|ページ|リンク)$/i, showLinks],
   [/^\/?(undo)(@\w+)?$|^(取消|取り消し|取消し)$/i, undoLastGymLog],
 ];
@@ -585,9 +722,11 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
     if (part[1] === "parts") return showUnclassified(ctx);
     if (part[1] === "plan") return showPlanEditor(ctx);
     if (part[1] === "links") return showLinks(ctx);
+    if (part[1] === "ask") return askNow(ctx);
     if (part[1] === "short") return makeShortGoal(ctx);
     return;
   }
+  if (part[0] === "ex") return handleExerciseAnswer(ctx, query, part, answer);
   if (part[0] === "bc") {
     if (part[1] === "drop") {
       await ctx.kv.put(`${BODYCOMP_KEY}:${part[2] ?? ""}`, "", { expirationTtl: 60 });
