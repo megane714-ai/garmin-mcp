@@ -17,7 +17,7 @@ import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
-import { unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
+import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
@@ -831,12 +831,14 @@ async function suggestPage(kv: KvLike, text = ""): Promise<Response> {
   const parts: string[] = [];
   // exercises whose muscle group is not decided yet: choose from a list (worked out live, so a saved choice disappears at once)
   const today = japanTime(new Date()).date;
-  const todo = unclassifiedExercises(await loadWorkoutsNamed(kv, addDays(today, -56)), today);
+  const recentWorkouts = await loadWorkoutsNamed(kv, addDays(today, -56));
+  const todo = unclassifiedExercises(recentWorkouts, today);
+  const details = unclassifiedDetails(recentWorkouts, today);
   if (todo.length) {
     parts.push("<h2>部位を選んでください</h2><p style=\"font-size:14px\">次の種目は、名前から部位を判定できませんでした。選んで保存すると、胸・背中などの集計に入ります。</p>");
     todo.forEach((name) => {
       const options = MANUAL_GROUPS.filter((g) => g !== "その他").map((g) => `<option value="${escapeHtml(g)}">${escapeHtml(g)}</option>`).join("");
-      parts.push(`<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(name)}</b><form method="post" action="/report/suggest"><input type="hidden" name="kind" value="group"><input type="hidden" name="name" value="${escapeHtml(name)}"><select name="group" style="font-size:16px;padding:.6rem;width:100%">${options}</select>${PASSWORD_FIELD}<button type="submit">この部位にする</button></form></div>`);
+      parts.push(`<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${escapeHtml(name)}</b>${details[name] ? `<br><span style="font-size:13px">${escapeHtml(details[name]!).replace(/\n/g, "<br>")}</span>` : ""}<form method="post" action="/report/suggest"><input type="hidden" name="kind" value="group"><input type="hidden" name="name" value="${escapeHtml(name)}"><select name="group" style="font-size:16px;padding:.6rem;width:100%">${options}</select>${PASSWORD_FIELD}<button type="submit">この部位にする</button></form></div>`);
     });
   }
   if (s) {
