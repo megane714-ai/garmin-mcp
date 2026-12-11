@@ -47,6 +47,12 @@ export interface ExerciseSetting {
   repMax?: number;
   /** Smallest weight step in kg (dumbbells with 1 kg steps: 1). */
   incrementKg?: number;
+  /** Heaviest weight of a machine (the end of its weight stack). At this weight no weight-up is advised. */
+  maxWeightKg?: number;
+  /** The person was already asked about rest-pause for this exercise (asked once, in Telegram). */
+  rpAsked?: boolean;
+  /** The person said the machine can still go heavier at this weight: not asked again until the weight is higher. */
+  maxCheckedKg?: number;
 }
 export type ExerciseSettings = Record<string, ExerciseSetting>;
 
@@ -323,7 +329,7 @@ export async function knownExercises(kv: KvLike, sinceDate: string): Promise<str
 
 // ---------------------------------------------------------------- Weight-up rules
 
-export type Action = "increase" | "add_reps" | "hold" | "hold_restpause" | "check_load";
+export type Action = "increase" | "add_reps" | "hold" | "hold_restpause" | "check_load" | "machine_max";
 
 export interface ExerciseAdvice {
   exercise: string;
@@ -407,6 +413,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "hold_restpause";
       target = `ストレートで全セット${repMax}回`;
       reason = `レストポーズ種目のため、連続で何回できたか分かりません。重量は据え置き。小休止なしで全セット${repMax}回に届いたら、+${step}kgにします。`;
+    } else if (allAtTop && weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg) {
+      action = "machine_max";
+      target = `${weight}kgのまま、1回ごとの質を上げる`;
+      reason = `マシンの上限（${setting.maxWeightKg}kg）に達しており、全${reps.length}セットが上限${repMax}回です。重量は上げられないため、次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
     } else if (allAtTop) {
       action = "increase";
       next = weight === null ? null : round(weight + step, 2);
@@ -1343,6 +1353,7 @@ export const SYSTEM_PROMPT = [
   ...PROFILE_RULES,
   "・adviceの action と nextWeightKg は、コードが決めた結論。変更しない。理由を、短く分かりやすく言い換える。",
   "・action が hold_restpause の種目は、重量アップを勧めない。",
+  "・action が machine_max の種目は、マシンの重量が上限に達している。重量アップは勧めず、reason にある負荷の上げ方を、短く言い換える。",
   "・睡眠の平均が6時間未満、またはHRVが明らかに下がっている週は、重量アップより回復を優先するよう添える。",
   "・missingGroups や dataNotes は、評価の限界として伝える。",
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
@@ -1404,6 +1415,7 @@ const ACTION_LABEL: Record<Action, string> = {
   hold: "据え置き",
   hold_restpause: "据え置き（レストポーズ）",
   check_load: "要見直し",
+  machine_max: "据え置き（マシンの上限）",
 };
 
 const GOAL_STATE_LABEL: Record<GoalStatus["state"], string> = {
