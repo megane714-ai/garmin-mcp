@@ -651,6 +651,8 @@ export interface PlannedDay {
   date: string;
   weekday: string;
   kind: "gym" | "home";
+  /** Home days follow the person's routine: Train A (push: chest, triceps) or Train B (pull: back, biceps). */
+  role?: "A" | "B";
   /** The free time slots of that day, and the one suggested (the evening if free, else afternoon, else morning). */
   freeSlots: string[];
   suggestedSlot: string;
@@ -723,8 +725,8 @@ export function nextMondayAfter(date: string): string {
 
 const dayOffset = (weekday: number): number => (weekday + 6) % 7; // Monday = 0
 const WANTED_TRAINING_DAYS = 4;
-const PUSH = ["胸", "三頭筋", "肩"];
-const PULL = ["背中", "二頭筋"];
+/** Home days are Train A (push) or Train B (pull); shoulders and abs are short extras that go on any home day. */
+const ROLE_OF_GROUP: Record<string, "A" | "B"> = { 胸: "A", 三頭筋: "A", 背中: "B", 二頭筋: "B", 前腕: "B" };
 
 /**
  * Weekdays the person usually trains at the gym, read from the manually logged (gym) sessions of the last 5 weeks.
@@ -773,7 +775,12 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
 
   // pick the training days: gym days first, then free days as far from the chosen ones as possible
   const maxHome = Math.max(...EXPECTED_GROUPS.map((g) => placementOf(placement, g).home));
-  const wantedDays = Math.max(WANTED_TRAINING_DAYS, gymDays.length + maxHome);
+  const demand = { A: 1, B: 1 };
+  for (const g of EXPECTED_GROUPS) {
+    const role = ROLE_OF_GROUP[g];
+    if (role) demand[role] = Math.max(demand[role], placementOf(placement, g).home);
+  }
+  const wantedDays = Math.max(WANTED_TRAINING_DAYS, gymDays.length + Math.max(maxHome, demand.A + demand.B));
   const chosen = [...gymDays];
   while (chosen.length < Math.min(wantedDays, usable.length)) {
     let best = -1;
@@ -802,21 +809,33 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
   const targetOf = (g: string): number => (Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g]! : defaultTargetOf(g));
   const groupsByDay = new Map<number, { group: string; targetSets: number; where: "gym" | "home" }[]>(chosen.map((d) => [d, []]));
   const load = (d: number): number => groupsByDay.get(d)!.reduce((n, g) => n + g.targetSets, 0);
-  const pushDays: number[] = [];
-  chosen.forEach((d, i) => (i % 2 === 0 ? pushDays : []).push(d));
+  // home days alternate Train A / Train B, as many of each as the groups need (chest and triceps on A, back and biceps on B)
+  const roleOfDay = new Map<number, "A" | "B">();
+  const left = { ...demand };
+  for (const d of homeDays) {
+    const previous = roleOfDay.get(homeDays[homeDays.indexOf(d) - 1] ?? -1);
+    let role: "A" | "B" = left.A >= left.B ? "A" : "B";
+    if (previous === role && left[role === "A" ? "B" : "A"] > 0) role = role === "A" ? "B" : "A"; // never the same role on neighbouring home days if the other is wanted
+    roleOfDay.set(d, role);
+    left[role] = Math.max(0, left[role] - 1);
+    if (left.A === 0 && left.B === 0) {
+      left.A = demand.A;
+      left.B = demand.B;
+    }
+  }
   const placedDays = new Map<string, number[]>();
 
   /** One session of a group on the best day of the wanted kind: not a day that already has it, spaced from its other sessions, on a matching push/pull day, not overloaded. */
   const place = (group: string, sets: number, where: "gym" | "home"): boolean => {
     const mine = placedDays.get(group) ?? [];
-    const isPush = PUSH.includes(group);
-    const candidates = where === "gym" ? gymDays : homeDays.length ? homeDays : gymDays;
+    const role = ROLE_OF_GROUP[group];
+    const homeCandidates = homeDays.length ? (role ? homeDays.filter((d) => roleOfDay.get(d) === role) : homeDays) : gymDays;
+    const candidates = where === "gym" ? gymDays : homeCandidates;
     let best = -1;
     let bestScore = Infinity;
     for (const d of candidates) {
       if (mine.includes(d)) continue;
       let score = load(d);
-      if (group !== "脚" && group !== "腹" && pushDays.includes(d) !== isPush) score += 8; // keep push and pull groups on alternate days
       if (mine.some((m) => Math.abs(dayOffset(m) - dayOffset(d)) < 2)) score += 20; // 2 days of rest between sessions of a group
       score += dayOffset(d) / 100; // earlier day on a tie
       if (score < bestScore) {
@@ -864,6 +883,7 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
       date: shiftDate(weekStart, dayOffset(d)),
       weekday: WEEKDAY_LABELS[d]!,
       kind: gymDays.includes(d) ? "gym" : "home",
+      ...(roleOfDay.has(d) ? { role: roleOfDay.get(d) } : {}),
       freeSlots: slots.map((s) => SLOT_LABEL[s]),
       suggestedSlot: SLOT_LABEL[suggested],
       groups,
@@ -1400,7 +1420,7 @@ export function renderNextWeekPlan(facts: ReportFacts): string {
   const plan = facts.nextWeek;
   const lines: string[] = [`■来週の予定（${plan.weekStart.slice(5).replace("-", "/")}〜${plan.weekEnd.slice(5).replace("-", "/")}）`];
   for (const d of plan.days) {
-    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}・${d.suggestedSlot}）${d.kind === "gym" ? "ジム" : "家"}：${d.groups.map((g) => `${g.group} ${g.targetSets}`).join(" / ")}（計${d.totalSets}セット）`);
+    lines.push(`・${d.date.slice(5).replace("-", "/")}（${d.weekday}・${d.suggestedSlot}）${d.kind === "gym" ? "ジム" : d.role ? `家・Train ${d.role}` : "家"}：${d.groups.map((g) => `${g.group} ${g.targetSets}`).join(" / ")}（計${d.totalSets}セット）`);
   }
   const counts = EXPECTED_GROUPS.map((group) => {
     const sessions = plan.days.flatMap((d) => d.groups).filter((g) => g.group === group);
