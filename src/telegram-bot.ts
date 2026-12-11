@@ -43,7 +43,7 @@ import {
   type StoredExercise,
   type StoredWorkout,
 } from "./weekly-report";
-import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedExercises } from "./auto-suggest";
+import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedDetails, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
 import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
 import { describeRead, evaluateBodyComp, extractBodyComp, loadBodyComps, normalizeBodyComp, saveBodyComp, type BodyComp } from "./bodycomp";
@@ -330,7 +330,9 @@ async function showSuggestions(ctx: Ctx): Promise<void> {
 
 async function showUnclassified(ctx: Ctx): Promise<void> {
   const today = japanTime(ctx.now).date;
-  const names = unclassifiedExercises(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today).slice(0, 8);
+  const recent = await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56));
+  const names = unclassifiedExercises(recent, today).slice(0, 8);
+  const details = unclassifiedDetails(recent, today);
   await ctx.kv.put(UNCLASSIFIED_KEY, JSON.stringify(names), { expirationTtl: 7 * 86400 });
   if (!names.length) {
     await send(ctx, "部位が決まっていない種目は、ありません。");
@@ -338,7 +340,7 @@ async function showUnclassified(ctx: Ctx): Promise<void> {
   }
   for (const [i, name] of names.entries()) {
     const buttons = GROUP_CHOICES.filter((g) => g !== "その他").map((g) => ({ text: g, callback_data: `gp:${i}:${g}` }));
-    await send(ctx, `「${name}」は、どの部位ですか？`, { inline_keyboard: chunk(buttons, 4) });
+    await send(ctx, `「${name}」は、どの部位ですか？${details[name] ? `\n${details[name]}` : ""}`, { inline_keyboard: chunk(buttons, 4) });
   }
 }
 
