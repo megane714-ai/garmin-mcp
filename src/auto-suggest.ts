@@ -46,6 +46,35 @@ export function unclassifiedExercises(all: StoredWorkout[], today: string): stri
   return [...names].sort((a, b) => a.localeCompare(b, "ja"));
 }
 
+const WEEKDAY_JA = ["日", "月", "火", "水", "木", "金", "土"];
+
+/**
+ * For each unclassified exercise: when it was last done, its sets, and what else was logged that day,
+ * so the person can tell which machine it was (the watch sometimes records sets without an exercise name: "unknown exercise").
+ */
+export function unclassifiedDetails(all: StoredWorkout[], today: string): Record<string, string> {
+  const from = shiftDate(today, -56);
+  const out: Record<string, string> = {};
+  for (const name of unclassifiedExercises(all, today)) {
+    let found: { date: string; sets: { reps?: number | null; weightKg?: number | null }[] } | null = null;
+    for (const w of all) {
+      if (w.name !== "その他" || w.date < from) continue;
+      for (const e of w.exercises) {
+        if (e.exercise !== name) continue;
+        const sets = e.sets.filter((x) => typeof x.reps === "number" && x.reps > 0);
+        if (sets.length && (!found || w.date > found.date)) found = { date: w.date, sets };
+      }
+    }
+    if (!found) continue;
+    const date = found.date;
+    const weekday = WEEKDAY_JA[new Date(`${date}T00:00:00Z`).getUTCDay()];
+    const shown = found.sets.slice(0, 4).map((x) => `${typeof x.weightKg === "number" ? `${x.weightKg}kg` : "重量なし"}×${x.reps}回`).join("、");
+    const others = [...new Set(all.filter((w) => w.date === date).flatMap((w) => w.exercises.map((e) => e.exercise)).filter((n) => n !== name))].slice(0, 4);
+    out[name] = `最後に記録された日：${date.slice(5).replace("-", "/")}（${weekday}）\n${found.sets.length}セット：${shown}${found.sets.length > 4 ? " ほか" : ""}${others.length ? `\nこの日の、ほかの種目：${others.join("、")}` : ""}${name === "unknown exercise" ? "\n※時計で種目が選ばれないまま記録されたセットです。この日の器具から、思い当たる部位を選んでください。" : ""}`;
+  }
+  return out;
+}
+
 export interface Suggestions {
   /** The day the suggestions were made (YYYY-MM-DD). */
   madeOn: string;
