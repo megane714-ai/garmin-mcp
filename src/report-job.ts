@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
+import { askExerciseQuestions, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
@@ -536,6 +536,7 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
     const origin = await siteOrigin(kv);
     const sent = await sendTelegram(env, linkify(text, origin), reportButtons(text, origin) ?? undefined);
     if (sent.ok) await markReportSent(kv, now, kind);
+    if (sent.ok) await askExerciseQuestions(env, kv, now);
     return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, source, telegramStatus: sent.status || undefined };
   } catch {
     return { kind, outcome: "error" };
@@ -735,14 +736,15 @@ ${groupForm}`;
       return `<tr><td>${escapeHtml(name)}<input type="hidden" name="name_${i}" value="${escapeHtml(name)}"></td>
 <td><input class="k" type="checkbox" name="rp_${i}" value="1"${s.style === "restpause" ? " checked" : ""}></td>
 <td><input class="n" type="number" name="min_${i}" min="1" max="50" value="${s.repMin ?? DEFAULT_REP_MIN}"></td>
-<td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? DEFAULT_REP_MAX}"></td></tr>`;
+<td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? DEFAULT_REP_MAX}"></td>
+<td><input class="n" type="number" name="mw_${i}" min="1" max="500" step="0.5" value="${s.maxWeightKg ?? ""}" placeholder="なし"></td></tr>`;
     })
     .join("");
   return page(
     "種目の設定",
-    `${note(text)}<p>レストポーズを使う種目にチェックを入れます（チェックした種目は、重量アップを提案しません）。回数の範囲は、重量アップの判断に使います。</p>
+    `${note(text)}<p>レストポーズを使う種目にチェックを入れます（チェックした種目は、重量アップを提案しません）。回数の範囲は、重量アップの判断に使います。マシンの上限kgを入れると、その重量では、重量アップを提案しません（Telegramの質問に答えると、自動で入ります）。</p>
 <form method="post" action="/report/exercises">
-<div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th></tr>${rows}</table></div>
+<div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th><th>マシンの<br>上限kg</th></tr>${rows}</table></div>
 <input type="hidden" name="count" value="${names.length}">
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
@@ -1068,18 +1070,25 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
 
   if (path === "/report/exercises") {
     const count = Math.min(200, Number(form.get("count") ?? "0") || 0);
+    const before = await loadExerciseSettings(kv);
     const next: ExerciseSettings = {};
     for (let i = 0; i < count; i++) {
       const name = String(form.get(`name_${i}`) ?? "");
       if (!name) continue;
       const min = Number(form.get(`min_${i}`));
       const max = Number(form.get(`max_${i}`));
+      const machineMax = Number(form.get(`mw_${i}`));
+      const old = before[name] ?? {};
       const setting: ExerciseSettings[string] = {};
+      if (old.rpAsked) setting.rpAsked = true; // answers given in Telegram are kept
+      if (old.maxCheckedKg !== undefined) setting.maxCheckedKg = old.maxCheckedKg;
       if (form.get(`rp_${i}`) === "1") setting.style = "restpause";
       if (Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 50 && min < max && (min !== DEFAULT_REP_MIN || max !== DEFAULT_REP_MAX)) {
         setting.repMin = min;
         setting.repMax = max;
       }
+      if (String(form.get(`mw_${i}`) ?? "").trim() !== "" && Number.isFinite(machineMax) && machineMax > 0 && machineMax <= 500) setting.maxWeightKg = machineMax;
+      if (old.incrementKg !== undefined) setting.incrementKg = old.incrementKg;
       if (Object.keys(setting).length) next[name] = setting;
     }
     await saveExerciseSettings(kv, next);
@@ -1118,6 +1127,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       if (match[2] === "send") {
         const sent = await sendTelegram(env, linkify(text, await siteOrigin(kv)), reportButtons(text, await siteOrigin(kv)) ?? undefined);
         status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
+        if (sent.ok) await askExerciseQuestions(env, kv, now);
       }
       return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
     }
