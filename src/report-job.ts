@@ -738,14 +738,15 @@ ${groupForm}`;
 <td><input class="k" type="checkbox" name="rp_${i}" value="1"${s.style === "restpause" ? " checked" : ""}></td>
 <td><input class="n" type="number" name="min_${i}" min="1" max="50" value="${s.repMin ?? defaultRepRange(name)[0]}"></td>
 <td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? defaultRepRange(name)[1]}"></td>
-<td><input class="n" type="number" name="mw_${i}" min="1" max="500" step="0.5" value="${s.maxWeightKg ?? ""}" placeholder="なし"></td></tr>`;
+<td><input class="n" type="number" name="mw_${i}" min="1" max="500" step="0.5" value="${s.maxWeightKg ?? ""}" placeholder="なし"></td>
+<td><input type="date" name="hu_${i}" value="${s.holdUntil ?? ""}" style="font-size:16px"></td></tr>`;
     })
     .join("");
   return page(
     "種目の設定",
-    `${note(text)}<p>レストポーズを使う種目にチェックを入れます（チェックした種目は、重量アップを提案しません）。回数の範囲は、重量アップの判断に使います。マシンの上限kgを入れると、その重量では、重量アップを提案しません（Telegramの質問に答えると、自動で入ります）。</p>
+    `${note(text)}<p>レストポーズを使う種目にチェックを入れます（チェックした種目は、重量アップを提案しません）。回数の範囲は、重量アップの判断に使います。マシンの上限kgを入れると、その重量では、重量アップを提案しません（Telegramの質問に答えると、自動で入ります）。ストレートで実施できているが、慣れるまで重量を上げたくない種目は、レストポーズではなく、「重量を据え置く」の日付を入れます。</p>
 <form method="post" action="/report/exercises">
-<div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th><th>マシンの<br>上限kg</th></tr>${rows}</table></div>
+<div style="overflow-x:auto"><table><tr><th>種目</th><th>レスト<br>ポーズ</th><th>下限</th><th>上限</th><th>マシンの<br>上限kg</th><th>重量を据え置く<br>（この日まで）</th></tr>${rows}</table></div>
 <input type="hidden" name="count" value="${names.length}">
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
@@ -1089,6 +1090,8 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
         setting.repMax = max;
       }
       if (String(form.get(`mw_${i}`) ?? "").trim() !== "" && Number.isFinite(machineMax) && machineMax > 0 && machineMax <= 500) setting.maxWeightKg = machineMax;
+      const holdUntil = String(form.get(`hu_${i}`) ?? "");
+      if (/^\d{4}-\d{2}-\d{2}$/.test(holdUntil)) setting.holdUntil = holdUntil;
       if (old.incrementKg !== undefined) setting.incrementKg = old.incrementKg;
       if (Object.keys(setting).length) next[name] = setting;
     }
