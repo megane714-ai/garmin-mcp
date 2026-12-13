@@ -59,6 +59,19 @@ export type ExerciseSettings = Record<string, ExerciseSetting>;
 export const DEFAULT_REP_MIN = 8;
 export const DEFAULT_REP_MAX = 12;
 export const DEFAULT_INCREMENT_KG = 1;
+/** Machine at its heaviest setting: the weight cannot go up, so the reps are stretched up to here. */
+export const MACHINE_MAX_REP_TOP = 20;
+
+/**
+ * Target rep range by kind of exercise. Hypertrophy is similar across about 5 to 30 reps when sets end near failure (Schoenfeld 2017, Lopez 2021),
+ * so the range is chosen for how safely and how close to failure the exercise can be done: heavy compound lifts lower, single-joint and machine work higher.
+ */
+export function defaultRepRange(name: string): [number, number] {
+  if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return [15, 25];
+  if (/エクステンション|カール|レイズ|フライ|ペック|アダクション|アブダクション|プッシュダウン|キックバック|フェイスプル/.test(name)) return [10, 15];
+  if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return [6, 10];
+  return [DEFAULT_REP_MIN, DEFAULT_REP_MAX];
+}
 export const EXPECTED_GROUPS = ["胸", "背中", "肩", "脚", "二頭筋", "三頭筋", "腹"];
 
 // ---------------------------------------------------------------- Workout store
@@ -396,8 +409,9 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     const previous = list.length > 1 ? list[list.length - 2]! : null;
     const setting = settings[name] ?? {};
     const style = setting.style ?? "straight";
-    const repMin = setting.repMin ?? DEFAULT_REP_MIN;
-    const repMax = setting.repMax ?? DEFAULT_REP_MAX;
+    const [defaultMin, defaultMax] = defaultRepRange(name);
+    const repMin = setting.repMin ?? defaultMin;
+    const repMax = setting.repMax ?? defaultMax;
     const step = setting.incrementKg ?? DEFAULT_INCREMENT_KG;
     const weight = workingWeight(last.sets);
     const reps = repsAt(last.sets, weight);
@@ -413,10 +427,16 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "hold_restpause";
       target = `ストレートで全セット${repMax}回`;
       reason = `レストポーズ種目のため、連続で何回できたか分かりません。重量は据え置き。小休止なしで全セット${repMax}回に届いたら、+${step}kgにします。`;
+    } else if (weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg && reps.length >= 2 && fewest >= repMin && !(reps.every((r) => r >= Math.max(repMax, MACHINE_MAX_REP_TOP)))) {
+      // The weight cannot go up: stretch the reps (limited loads work for growth up to about 30 reps when sets end near failure)
+      const top = Math.max(repMax, MACHINE_MAX_REP_TOP);
+      action = "add_reps";
+      target = `全セット${top}回（最少は${fewest}回）`;
+      reason = `マシンの上限（${setting.maxWeightKg}kg）のため、重量ではなく回数を伸ばします。余力0〜2回まで追い込む前提で、全セット${top}回を目指します。`;
     } else if (allAtTop && weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg) {
       action = "machine_max";
       target = `${weight}kgのまま、1回ごとの質を上げる`;
-      reason = `マシンの上限（${setting.maxWeightKg}kg）に達しており、全${reps.length}セットが上限${repMax}回です。重量は上げられないため、次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
+      reason = `マシンの上限（${setting.maxWeightKg}kg）で、全${reps.length}セットが${Math.max(repMax, MACHINE_MAX_REP_TOP)}回以上です。次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
     } else if (allAtTop) {
       action = "increase";
       next = weight === null ? null : round(weight + step, 2);
@@ -613,6 +633,32 @@ export interface GroupProgress {
   setsSoFar: number;
   remainingSets: number;
   percent: number;
+}
+
+/**
+ * Weekly evaluation worded in code, from numbers: sets per muscle group and how often it was trained.
+ * Basis: weekly sets up to about 10 or more per group give more growth (Schoenfeld 2017), and splitting them over 2+ days is at least as good as 1 day (Schoenfeld 2016, Pelland 2024).
+ * The person trains close to failure (0-2 reps left), so that is assumed rather than asked for every set.
+ */
+export function trainingEvaluation(week: StoredWorkout[]): string[] {
+  const lines: string[] = ["全セットを、余力0〜2回の限界近くまで行っている前提で評価しています。"];
+  for (const group of EXPECTED_GROUPS) {
+    let sets = 0;
+    const days = new Set<string>();
+    for (const raw of week) {
+      const { workout } = cleanWorkout(raw);
+      if (!(workout.name.includes(group) || (group === "脚" && workout.name.includes("足")))) continue;
+      const n = workout.exercises.reduce((sum, e) => sum + e.sets.length, 0);
+      if (!n) continue;
+      sets += n;
+      days.add(workout.date);
+    }
+    if (!sets) continue;
+    if (sets < 10) lines.push(`${group}：週${sets}セット（${days.size}日）。研究では、1部位あたり週10セット前後までは、増やすほど筋肥大が進みやすいとされます。まだ伸ばせる量です。`);
+    else if (sets > 20) lines.push(`${group}：週${sets}セット（${days.size}日）。週20セットを超える分は、上積みが小さくなり、疲労が増えやすい量です。`);
+    if (days.size === 1 && sets >= 8) lines.push(`${group}：${sets}セットを1日に集中しています。同じ量を週2回に分けるほうが、効果が同じか有利になる傾向があります。`);
+  }
+  return lines;
 }
 
 /** For each expected muscle group: this week's sets against the weekly target (default 12 sets). */
@@ -1138,6 +1184,8 @@ export interface ReportFacts {
   /** Sessions typed in by hand (gym machines). They are already counted in sessions, groups and advice. */
   manualSessions: number;
   weekGroups: GroupProgress[];
+  /** Sets and frequency per muscle group, worded in code with the research basis. */
+  trainingEvaluation: string[];
   /** Next week's days and muscle groups, built in code from the days the person declared. */
   nextWeek: NextWeekPlan;
   missingGroups: string[];
@@ -1213,6 +1261,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     groups,
     manualSessions,
     weekGroups: groupProgress(input.workouts, input.targets),
+    trainingEvaluation: trainingEvaluation(input.workouts),
     nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.placement, [...input.history, ...input.workouts]),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings),
@@ -1356,6 +1405,7 @@ export const SYSTEM_PROMPT = [
   "・action が machine_max の種目は、マシンの重量が上限に達している。重量アップは勧めず、reason にある負荷の上げ方を、短く言い換える。",
   "・睡眠の平均が6時間未満、またはHRVが明らかに下がっている週は、重量アップより回復を優先するよう添える。",
   "・missingGroups や dataNotes は、評価の限界として伝える。",
+  "・trainingEvaluation は、部位ごとの週のセット数と頻度についての、根拠つきの評価。事実としてそのまま短くまとめ、書かれていない研究や数字は、足さない。効果の大きさを断言しない。",
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。",
   "・来週の予定（日ごとの部位・セット数・時間帯）は、コードが、あなたの文章の後ろに「■来週の予定」として追記する。同じ日程や数字は、書かない。nextWeek.notes に注意があれば、「■来週に向けて」で、一言だけ触れる。",
