@@ -57,6 +57,7 @@ import {
   workoutFingerprint,
   DEFAULT_REP_MAX,
   DEFAULT_REP_MIN,
+  defaultRepRange,
   GOAL_LEVELS,
   knownExercises,
   loadExerciseSettings,
@@ -735,8 +736,8 @@ ${groupForm}`;
       const s = settings[name] ?? {};
       return `<tr><td>${escapeHtml(name)}<input type="hidden" name="name_${i}" value="${escapeHtml(name)}"></td>
 <td><input class="k" type="checkbox" name="rp_${i}" value="1"${s.style === "restpause" ? " checked" : ""}></td>
-<td><input class="n" type="number" name="min_${i}" min="1" max="50" value="${s.repMin ?? DEFAULT_REP_MIN}"></td>
-<td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? DEFAULT_REP_MAX}"></td>
+<td><input class="n" type="number" name="min_${i}" min="1" max="50" value="${s.repMin ?? defaultRepRange(name)[0]}"></td>
+<td><input class="n" type="number" name="max_${i}" min="1" max="50" value="${s.repMax ?? defaultRepRange(name)[1]}"></td>
 <td><input class="n" type="number" name="mw_${i}" min="1" max="500" step="0.5" value="${s.maxWeightKg ?? ""}" placeholder="なし"></td></tr>`;
     })
     .join("");
@@ -1083,7 +1084,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       if (old.rpAsked) setting.rpAsked = true; // answers given in Telegram are kept
       if (old.maxCheckedKg !== undefined) setting.maxCheckedKg = old.maxCheckedKg;
       if (form.get(`rp_${i}`) === "1") setting.style = "restpause";
-      if (Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 50 && min < max && (min !== DEFAULT_REP_MIN || max !== DEFAULT_REP_MAX)) {
+      if (Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 50 && min < max && (min !== defaultRepRange(name)[0] || max !== defaultRepRange(name)[1])) {
         setting.repMin = min;
         setting.repMax = max;
       }
