@@ -53,6 +53,8 @@ export interface ExerciseSetting {
   rpAsked?: boolean;
   /** The person said the machine can still go heavier at this weight: not asked again until the weight is higher. */
   maxCheckedKg?: number;
+  /** Straight sets, but the weight stays until this date (the person is still learning the movement). "YYYY-MM-DD". */
+  holdUntil?: string;
 }
 export type ExerciseSettings = Record<string, ExerciseSetting>;
 
@@ -342,7 +344,7 @@ export async function knownExercises(kv: KvLike, sinceDate: string): Promise<str
 
 // ---------------------------------------------------------------- Weight-up rules
 
-export type Action = "increase" | "add_reps" | "hold" | "hold_restpause" | "check_load" | "machine_max";
+export type Action = "increase" | "add_reps" | "hold" | "hold_restpause" | "check_load" | "machine_max" | "hold_weight";
 
 export interface ExerciseAdvice {
   exercise: string;
@@ -392,7 +394,8 @@ function repsAt(sets: SetEntry[], weight: number | null): number[] {
 }
 
 /** One recommendation per exercise, from the most recent session of that exercise. */
-export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSettings): ExerciseAdvice[] {
+export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSettings, asOf?: string): ExerciseAdvice[] {
+  const today = asOf ?? workouts.reduce((latest, w) => (w.date > latest ? w.date : latest), "");
   const sessions = new Map<string, { date: string; group: string; sets: SetEntry[] }[]>();
   for (const raw of workouts) {
     const { workout } = cleanWorkout(raw);
@@ -427,6 +430,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "hold_restpause";
       target = `ストレートで全セット${repMax}回`;
       reason = `レストポーズ種目のため、連続で何回できたか分かりません。重量は据え置き。小休止なしで全セット${repMax}回に届いたら、+${step}kgにします。`;
+    } else if (setting.holdUntil && setting.holdUntil >= today && weight !== null) {
+      action = "hold_weight";
+      target = `${repMax}回を、フォームと可動域を整えながら`;
+      reason = `${setting.holdUntil.slice(5).replace("-", "/")}まで、重量を据え置く設定です（慣れるまで）。回数を安定させ、動作をゆっくり、可動域を広く、を意識します。`;
     } else if (weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg && reps.length >= 2 && fewest >= repMin && !(reps.every((r) => r >= Math.max(repMax, MACHINE_MAX_REP_TOP)))) {
       // The weight cannot go up: stretch the reps (limited loads work for growth up to about 30 reps when sets end near failure)
       const top = Math.max(repMax, MACHINE_MAX_REP_TOP);
@@ -1264,7 +1271,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     trainingEvaluation: trainingEvaluation(input.workouts),
     nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.placement, [...input.history, ...input.workouts]),
     missingGroups: missingGroups(groups),
-    advice: adviseExercises(all, input.settings),
+    advice: adviseExercises(all, input.settings, input.periodEnd),
     records: detectRecords(input.workouts, input.history),
     goals,
     recovery: input.recovery ?? null,
@@ -1402,6 +1409,7 @@ export const SYSTEM_PROMPT = [
   ...PROFILE_RULES,
   "・adviceの action と nextWeightKg は、コードが決めた結論。変更しない。理由を、短く分かりやすく言い換える。",
   "・action が hold_restpause の種目は、重量アップを勧めない。",
+  "・action が hold_weight の種目は、本人の希望で、慣れるまで重量を据え置いている。重量アップは勧めず、reason を短く言い換える。",
   "・action が machine_max の種目は、マシンの重量が上限に達している。重量アップは勧めず、reason にある負荷の上げ方を、短く言い換える。",
   "・睡眠の平均が6時間未満、またはHRVが明らかに下がっている週は、重量アップより回復を優先するよう添える。",
   "・missingGroups や dataNotes は、評価の限界として伝える。",
@@ -1466,6 +1474,7 @@ const ACTION_LABEL: Record<Action, string> = {
   hold_restpause: "据え置き（レストポーズ）",
   check_load: "要見直し",
   machine_max: "据え置き（マシンの上限）",
+  hold_weight: "据え置き（慣れるまで）",
 };
 
 const GOAL_STATE_LABEL: Record<GoalStatus["state"], string> = {
