@@ -423,6 +423,7 @@ async function makeShortGoal(ctx: Ctx): Promise<void> {
 
 const ASK_KEY = "tg:ask";
 const MAX_QUESTIONS_PER_RUN = 3;
+const HOLD_DAYS = 28;
 
 /** Short stable code for an exercise name (callback data is limited to 64 bytes). */
 function nameCode(name: string): string {
@@ -454,13 +455,14 @@ async function exerciseState(kv: KvLike, today: string): Promise<ExerciseState> 
   const settings = await loadExerciseSettings(kv);
   const machineLike = new Set<string>();
   for (const w of workouts) if (w.source === "manual" || w.venue === "gym") for (const e of w.exercises) machineLike.add(e.exercise);
-  return { advice: adviseExercises(workouts, settings), settings, machineLike };
+  return { advice: adviseExercises(workouts, settings, today), settings, machineLike };
 }
 
 /** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
-function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): "rp" | "mx" | null {
+function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): "rp" | "mx" | "hd" | null {
   if (a.lastDate < shiftDate(today, -7)) return null;
   const setting = state.settings[a.exercise] ?? {};
+  if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
   if (!setting.rpAsked && setting.style === undefined) return "rp";
   if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
   return null;
@@ -482,9 +484,16 @@ async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number>
     await ctx.kv.put(askedKey, today, { expirationTtl: 10 * 86400 });
     await rememberNames(ctx.kv, [a.exercise]);
     const code = nameCode(a.exercise);
-    if (q === "rp") {
+    if (q === "hd") {
+      await send(ctx, `「${a.exercise}」の、重量の据え置き期間が終わりました（${a.currentWeightKg}kg、全セット${a.repRange[1]}回）。\n重量を上げてよいですか？`, {
+        inline_keyboard: [[{ text: "上げる", callback_data: `ex:hd:${code}:0` }, { text: "もう4週間据え置く", callback_data: `ex:hd:${code}:1` }]],
+      });
+    } else if (q === "rp") {
       await send(ctx, `「${a.exercise}」（${a.lastDate.slice(5).replace("-", "/")}：${a.lastSets}）\nレストポーズ（短い小休止を挟んで、続けて回数を重ねること）を使いましたか？\n使う種目は、重量アップを提案しません。`, {
-        inline_keyboard: [[{ text: "使った", callback_data: `ex:rp:${code}:1` }, { text: "使っていない", callback_data: `ex:rp:${code}:0` }]],
+        inline_keyboard: [
+          [{ text: "使った", callback_data: `ex:rp:${code}:1` }, { text: "使っていない", callback_data: `ex:rp:${code}:0` }],
+          [{ text: "ストレートだが、重量は据え置く", callback_data: `ex:rp:${code}:2` }],
+        ],
       });
     } else {
       await send(ctx, `「${a.exercise}」は、${a.currentWeightKg}kgで全セットが上限の${a.repRange[1]}回に届きました。\nこのまま重量アップを提案する前に確認します。マシンの重量は、まだ上げられますか？`, {
@@ -497,7 +506,17 @@ async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number>
 }
 
 async function askNow(ctx: Ctx): Promise<void> {
-  if (!(await askAbout(ctx, undefined, true))) await send(ctx, "いま確認したい種目は、ありません。");
+  const asked = await askAbout(ctx, undefined, true);
+  // exercises set to rest-pause earlier: one tap to change them to "straight sets, weight held" (used when rest-pause only meant "do not raise yet")
+  const settings = await loadExerciseSettings(ctx.kv);
+  const rest = Object.entries(settings).filter(([, v]) => v.style === "restpause").map(([n]) => n).slice(0, 8);
+  if (rest.length) {
+    await rememberNames(ctx.kv, rest);
+    await send(ctx, "レストポーズにしている種目です。実際はストレートで、重量を上げたくないだけの種目は、押すと「4週間、重量を据え置く」に切り替わります。", {
+      inline_keyboard: rest.map((n) => [{ text: `${n.slice(0, 24)} → 据え置きに切り替え`, callback_data: `ex:sw:${nameCode(n)}:1` }]),
+    });
+  }
+  if (!asked && !rest.length) await send(ctx, "いま確認したい種目は、ありません。");
 }
 
 /** After a report is sent: asks about the exercises that need an answer (at most 3), so no settings page has to be opened. */
@@ -527,9 +546,29 @@ async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answe
   let done: string;
   if (part[1] === "rp") {
     current.rpAsked = true;
+    delete current.style;
     if (part[3] === "1") current.style = "restpause";
-    else delete current.style;
-    done = part[3] === "1" ? `✅「${name}」は、レストポーズ使用として記録しました。重量アップは提案しません。` : `✅「${name}」は、ストレートセットとして記録しました。`;
+    if (part[3] === "2") current.holdUntil = shiftDate(today, HOLD_DAYS);
+    done =
+      part[3] === "1"
+        ? `✅「${name}」は、レストポーズ使用として記録しました。重量アップは提案しません。`
+        : part[3] === "2"
+          ? `✅「${name}」は、ストレートセットのまま、${current.holdUntil}まで重量を据え置きます。期限が来たら、もう一度聞きます。`
+          : `✅「${name}」は、ストレートセットとして記録しました。`;
+  } else if (part[1] === "hd") {
+    if (part[3] === "1") {
+      current.holdUntil = shiftDate(today, HOLD_DAYS);
+      done = `✅「${name}」は、${current.holdUntil}まで、重量を据え置きます。`;
+    } else {
+      delete current.holdUntil;
+      done = `✅「${name}」の据え置きを解除しました。条件を満たせば、重量アップを提案します。`;
+    }
+  } else if (part[1] === "sw") {
+    // switch a rest-pause exercise (set earlier) to "straight sets, weight held"
+    delete current.style;
+    current.rpAsked = true;
+    current.holdUntil = shiftDate(today, HOLD_DAYS);
+    done = `✅「${name}」を、ストレートセットで、${current.holdUntil}まで重量を据え置く設定に切り替えました。`;
   } else {
     const weight = advice?.currentWeightKg ?? null;
     if (weight === null) return void (await answer("重量が見つかりませんでした"));
