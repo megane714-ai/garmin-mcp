@@ -6,7 +6,8 @@
  * (the exercise must exist, numbers must be in range); nothing is changed until the person taps 承認.
  */
 
-import { askAi, EXPECTED_GROUPS, loadExerciseSettings, PERSONA, PROFILE_RULES, saveExerciseSettings, loadGroupTargets, saveGroupTargets, shiftDate, type ExerciseSetting, type KvLike, type LlmEnv } from "./weekly-report";
+import { savePhase, PHASE_LABEL, type Phase } from "./goal-plan";
+import { askAi, daysBetween, loadGoals, saveGoals, EXPECTED_GROUPS, loadExerciseSettings, PERSONA, PROFILE_RULES, saveExerciseSettings, loadGroupTargets, saveGroupTargets, shiftDate, type ExerciseSetting, type KvLike, type LlmEnv } from "./weekly-report";
 
 // ---------------------------------------------------------------- Weather
 
@@ -85,12 +86,14 @@ export interface CoachContext {
   planUpdates: string[];
   body: Record<string, unknown> | null;
   goals: string[];
+  phase?: string | null;
+  goalReview?: { verdict: string; lines: string[]; alternative: { weightKg: number; bodyFatPercent: number } | null; endDateForSameTargets: string | null } | null;
   weather: Weather | null;
 }
 
 // ---------------------------------------------------------------- Proposals
 
-export type ProposalKind = "hold_weight" | "rep_range" | "machine_max" | "target_sets" | "style";
+export type ProposalKind = "hold_weight" | "rep_range" | "machine_max" | "target_sets" | "style" | "phase" | "long_goal" | "mid_goal";
 
 export interface Proposal {
   id: string;
@@ -103,6 +106,12 @@ export interface Proposal {
   kg?: number;
   sets?: number;
   style?: "straight" | "restpause";
+  phase?: Phase;
+  bodyFat?: number;
+  endDate?: string;
+  title?: string;
+  details?: string;
+  sessions?: number;
   /** The AI's reason, shown with the buttons. */
   reason: string;
   status: "pending" | "applied" | "dismissed";
@@ -110,6 +119,14 @@ export interface Proposal {
 }
 
 const PROPOSALS_KEY = "coach:proposals";
+
+/** Adds proposals made by the code itself (the goal review), not by the AI. */
+export async function addProposals(kv: KvLike, list: Proposal[]): Promise<void> {
+  const all = await loadProposals(kv);
+  const open = new Set(all.filter((p) => p.status === "pending").map((p) => `${p.kind}:${p.phase ?? ""}${p.kg ?? ""}${p.bodyFat ?? ""}${p.endDate ?? ""}`));
+  const fresh = list.filter((p) => !open.has(`${p.kind}:${p.phase ?? ""}${p.kg ?? ""}${p.bodyFat ?? ""}${p.endDate ?? ""}`));
+  if (fresh.length) await saveProposals(kv, [...all, ...fresh]);
+}
 
 export async function loadProposals(kv: KvLike): Promise<Proposal[]> {
   try {
@@ -156,6 +173,25 @@ export function normalizeProposal(raw: unknown, knownExercises: string[], now: D
     const sets = Math.round(Number(r.sets));
     return EXPECTED_GROUPS.includes(group) && sets >= 4 && sets <= 30 ? { ...base, group, sets } : null;
   }
+  const today = now.toISOString().slice(0, 10);
+  const endDate = String(r.endDate ?? "");
+  const endOk = /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? daysBetween(today, endDate) : -1;
+  if (kind === "phase") {
+    const phase = String(r.phase ?? "") as Phase;
+    return phase in PHASE_LABEL ? { ...base, phase } : null;
+  }
+  if (kind === "long_goal") {
+    const kg = Number(r.kg);
+    const bodyFat = Number(r.bodyFat);
+    return isNum(kg) && kg >= 40 && kg <= 130 && isNum(bodyFat) && bodyFat >= 5 && bodyFat <= 35 && endOk >= 28 && endOk <= 450 ? { ...base, kg, bodyFat, endDate } : null;
+  }
+  if (kind === "mid_goal") {
+    const title = String(r.title ?? "").trim().slice(0, 60);
+    const sessions = r.sessions === undefined || r.sessions === null ? undefined : Math.round(Number(r.sessions));
+    const details = String(r.details ?? "").trim().slice(0, 300);
+    if (!title || endOk < 21 || endOk > 150 || (sessions !== undefined && !(sessions >= 1 && sessions <= 7))) return null;
+    return { ...base, title, endDate, details: details || undefined, sessions };
+  }
   return null;
 }
 
@@ -166,6 +202,9 @@ export function describeProposal(p: Proposal): string {
     case "machine_max": return `「${p.exercise}」の重量の上限を、${p.kg}kgにする`;
     case "style": return `「${p.exercise}」を、${p.style === "restpause" ? "レストポーズ" : "ストレートセット"}として扱う`;
     case "target_sets": return `「${p.group}」の週の目標を、${p.sets}セットにする`;
+    case "phase": return `いまの時期を「${PHASE_LABEL[p.phase!]}」にする`;
+    case "long_goal": return `長期目標を、体重${p.kg}kg・体脂肪率${p.bodyFat}%（${p.endDate}まで）にする`;
+    case "mid_goal": return `中期目標を、「${p.title}」（${p.endDate}まで${p.sessions ? `・週${p.sessions}回` : ""}）にする`;
   }
 }
 
@@ -179,7 +218,15 @@ export async function decideProposal(kv: KvLike, id: string, approve: boolean, t
     await saveProposals(kv, list);
     return "見送りました。";
   }
-  if (p.kind === "target_sets") {
+  if (p.kind === "phase") {
+    await savePhase(kv, { phase: p.phase!, since: today, reason: p.reason });
+  } else if (p.kind === "long_goal") {
+    const goals = await loadGoals(kv);
+    await saveGoals(kv, { ...goals, long: { title: `体重${p.kg}kg・体脂肪率${p.bodyFat}%`, details: p.reason, startDate: today, endDate: p.endDate!, targetWeightKg: p.kg, targetBodyFatPercent: p.bodyFat } });
+  } else if (p.kind === "mid_goal") {
+    const goals = await loadGoals(kv);
+    await saveGoals(kv, { ...goals, mid: { title: p.title!, details: p.details ? `${p.details}` : p.reason, startDate: today, endDate: p.endDate!, sessionsPerWeek: p.sessions ?? null } });
+  } else if (p.kind === "target_sets") {
     const targets = await loadGroupTargets(kv);
     await saveGroupTargets(kv, { ...targets, [p.group!]: p.sets! });
   } else {
@@ -270,8 +317,8 @@ export function chatPrompts(ctx: CoachContext, history: ChatTurn[], question: st
       ...PERSONA,
       "旦那様からの質問に、日本語で答えます。トレーニングの記録・体の状態・計画について、データに基づいて、具体的に答える。",
       "返すのは、次の形のJSONだけです（前後に文章やコードブロックを付けない）：",
-      '{"reply":"旦那様への答え（300字以内、見出し・箇条書きなし）","proposals":[{"kind":"hold_weight|rep_range|machine_max|target_sets|style","exercise":"種目名（JSONのadviceにある名前そのまま）","group":"部位（target_setsのみ）","days":7〜56,"min":回数,"max":回数,"kg":重量,"sets":セット数,"style":"straight|restpause","reason":"理由（60字以内）"}]}',
-      "proposalsは、設定を変えると良いと判断したときだけ、最大2件。使うキーは種類ごとに必要なものだけ（hold_weight: exercise, days／rep_range: exercise, min, max／machine_max: exercise, kg／target_sets: group, sets／style: exercise, style）。変更する必要がなければ、空の配列にする。",
+      '{"reply":"旦那様への答え（300字以内、見出し・箇条書きなし）","proposals":[{"kind":"hold_weight|rep_range|machine_max|target_sets|style","exercise":"種目名（JSONのadviceにある名前そのまま）","group":"部位（target_setsのみ）","days":7〜56,"min":回数,"max":回数,"kg":重量,"sets":セット数,"style":"straight|restpause","phase":"cut|recomp|build|maintain","bodyFat":体脂肪率,"endDate":"YYYY-MM-DD","title":"中期目標の題（40字以内）","details":"中期目標の中身（指標を含む、200字以内）","sessions":週の回数,"reason":"理由（60字以内）"}]}',
+      "proposalsは、設定を変えると良いと判断したときだけ、最大2件。使うキーは種類ごとに必要なものだけ（hold_weight: exercise, days／rep_range: exercise, min, max／machine_max: exercise, kg／target_sets: group, sets／style: exercise, style／phase: phase（時期の切り替え。cut=減量期,recomp=両立期,build=増量期,maintain=維持期）／long_goal: kg, bodyFat, endDate／mid_goal: title, details, endDate（8〜12週間先）, sessions）。目標の数値は、渡されたgoalReviewの数値の範囲に収める。変更する必要がなければ、空の配列にする。",
       "提案は、旦那様が承認ボタンを押すまで反映されない。反映済みのように書かない。",
       "守ること：",
       ...RULES,
