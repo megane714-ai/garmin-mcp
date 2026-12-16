@@ -70,10 +70,30 @@ export const MACHINE_MAX_REP_TOP = 20;
  */
 export function defaultRepRange(name: string): [number, number] {
   if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return [15, 25];
+  if (/サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト/.test(name)) return [12, 20];
   if (/エクステンション|カール|レイズ|フライ|ペック|アダクション|アブダクション|プッシュダウン|キックバック|フェイスプル/.test(name)) return [10, 15];
   if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return [6, 10];
   return [DEFAULT_REP_MIN, DEFAULT_REP_MAX];
 }
+export interface ExerciseProfile {
+  kind: "raise" | "isolation" | "compound" | "core" | "other";
+  /** Short label for the screens. */
+  label: string;
+  /** What to keep in mind for this exercise when judging the sets. */
+  note: string;
+}
+
+/** What kind of exercise this is: it decides the rep range and how the sets are judged. */
+export function exerciseProfile(name: string): ExerciseProfile {
+  if (/サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト/.test(name)) {
+    return { kind: "raise", label: "レイズ（三角筋の単関節）", note: "軽い重量でも効く種目です。反動を使わず、1kgずつ上げます。12〜20回の範囲で、最後の数回がきつくなる重量を選びます。" };
+  }
+  if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return { kind: "core", label: "腹・ふくらはぎなど（高回数向き）", note: "15〜25回の高回数が向く部位です。可動域とコントロールを優先します。" };
+  if (/エクステンション|カール|フライ|ペック|プッシュダウン|キックバック|フェイスプル|アダクション|アブダクション/.test(name)) return { kind: "isolation", label: "単関節（アイソレーション）", note: "10〜15回の範囲で、フォームを保てる重量で行います。" };
+  if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return { kind: "compound", label: "多関節（コンパウンド）", note: "6〜10回の範囲で、重量を伸ばす中心の種目です。重量アップを優先します。" };
+  return { kind: "other", label: "その他", note: "" };
+}
+
 export const EXPECTED_GROUPS = ["胸", "背中", "肩", "脚", "二頭筋", "三頭筋", "腹"];
 
 // ---------------------------------------------------------------- Workout store
@@ -246,6 +266,8 @@ const NAME_RULES: [RegExp, string][] = [
   [/レッグ|スクワット|ランジ|カーフ|ヒップ|アブダクション|アダクション|ハムストリング|大腿|臀|デッドリフト|squat|lunge|calf|leg|hip|deadlift/i, "脚"],
   [/カール|ハンマー|プリーチャー|バイセプス|curl|biceps/i, "二頭筋"],
   [/ラット|プルダウン|ローイング|ロー(?![テラ])|懸垂|チンニング|プルアップ|ハイパーエクステンション|バックエクステンション|シュラッグ|背|pull ?up|row|shrug/i, "背中"],
+  // raises first: "インクライン・ダンベル・サイドレイズ" is a shoulder exercise, not a chest one
+  [/サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト|lateral|front raise|rear delt/i, "肩"],
   [/インクライン|デクライン|ベンチ|チェスト|ペック|フライ|プッシュアップ|腕立|ディップス|bench|flye|fly|push ?up|chest/i, "胸"],
   [/ショルダー|サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト|アーノルド|アップライト|shoulder|lateral|raise/i, "肩"],
 ];
