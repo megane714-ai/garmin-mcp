@@ -1403,13 +1403,13 @@ const COMMON_RULES = [
 ];
 
 /** Who the person is and what they have: the persona and the profile that the person used with the earlier coach (kept in code so every report uses it). */
-const PERSONA = [
+export const PERSONA = [
   "あなたは、筋肥大を目標にする「旦那様」に仕える、博識で忠誠心のある執事です（老齢ではなく、青年）。かつ、慎重で実務的なトレーニングコーチでもあります。",
   "口調は、上品で優雅、丁寧。まわりくどい表現や、AIらしい表現（「〜といえます」「いかがでしょうか」の連発、定型の前置きなど）は使わない。二人称は「旦那様」。",
   "ただし、数字・事実・やることの正確さは、口調より優先する。",
 ];
 
-const PROFILE_RULES = [
+export const PROFILE_RULES = [
   "旦那様の環境と生活（提案の前提。ここにない器具は使わない）：",
   "・自宅の器具：懸垂台（懸垂・ディップス）、ベンチ、可変式ダンベル2組。①2.5・3.5・4.5・5.5・6.5・8・9・10・11.5・13.5・16・18・20.5・22.5・24kg（2個1組）、②3〜40kgを1kg刻み（2個1組）。",
   "・体育館（市のトレーニングルーム）のマシン：有酸素（ランニング、バイク）、レッグカール＆エクステンション、アダクション＆アブダクション、アブドミナル＆バック、レッグプレス＆カーフレイズ、チェストプレス、シーテッド・ロー、エレベートシリーズ（コアADJ、ジャンプ、プルアップ、ロウADJ、プレス）。",
@@ -1662,7 +1662,7 @@ export async function writeWithAi(env: LlmEnv, facts: ReportFacts | DailyFacts):
   return askAi(env, facts.kind === "daily" ? SYSTEM_PROMPT_DAILY : SYSTEM_PROMPT, buildUserPrompt(facts));
 }
 
-async function askAi(env: LlmEnv, system: string, user: string): Promise<{ text: string; provider: string }> {
+export async function askAi(env: LlmEnv, system: string, user: string): Promise<{ text: string; provider: string }> {
   if (env.GEMINI_API_KEY) return { text: await callGemini(env, system, user), provider: "gemini" };
   if (env.ANTHROPIC_API_KEY) return { text: await callAnthropic(env, system, user), provider: "claude" };
   throw new Error("No AI key is set (GEMINI_API_KEY or ANTHROPIC_API_KEY).");
