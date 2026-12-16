@@ -18,9 +18,9 @@ import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { appPage, handleHome, sessionCookie, sessionValid } from "./home";
 import { extractCondition, hasCondition, saveCondition } from "./recovery";
-import { askExerciseQuestions, notifyPlanUpdates, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
+import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
-import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
+import { digestDue, isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 import {
@@ -552,8 +552,6 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
     const sent = await sendTelegram(env, linkify(text, origin), reportButtons(text, origin) ?? undefined);
     if (sent.ok) await markReportSent(kv, now, kind);
     if (sent.ok) {
-      await notifyPlanUpdates(env, kv, now);
-      await askExerciseQuestions(env, kv, now);
     }
     return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, source, telegramStatus: sent.status || undefined };
   } catch {
@@ -561,19 +559,11 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
   }
 }
 
-const KEY_NOTICE_KEY = "garmin:key-notice";
-
-/** When Garmin refuses the key (401 / 403), tell the person in Telegram, with the steps, at most once a day. */
+/** When the sync result says Garmin refused the key (401 / 403), tell the person (one message a day, shared with alertIfKeyProblem). */
 async function notifyGarminKeyProblem(env: ReportJobEnv, now: Date, sync: JobResult["sync"]): Promise<void> {
   const error = (sync as { error?: string } | undefined)?.error;
   if (!error || !/\b(401|403)\b/.test(error)) return;
-  const kv = env.OAUTH_KV as unknown as KvLike;
-  if (await kv.get(KEY_NOTICE_KEY)) return;
-  await kv.put(KEY_NOTICE_KEY, japanTime(now).date, { expirationTtl: 20 * 3600 });
-  await sendTelegram(
-    env,
-    "⚠️ Garminのデータを読み取れません。Garmin Personal APIキーの期限が切れた可能性があります。\n\n直し方：\n1. Garminのサイトで、新しいPersonal APIキーを作成する\n2. Cloudflareのダッシュボードで、このWorker（garmin-mcp）の「設定」→「変数とシークレット」を開く\n3. GARMIN_PERSONAL_API_KEY を、新しいキーに書き換えて保存する\n\n直るまで、この通知は1日1回だけ送ります。",
-  );
+  await alertIfKeyProblem(env, now, error);
 }
 
 const KEY_ALERT_PREFIX = "garmin:key-alert:";
@@ -615,6 +605,13 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
   for (const kind of ["daily", "weekly"] as const) {
     const r = await runOne(env, now, kind);
     if (r) reports.push(r);
+  }
+  // the morning check: questions about the exercises and plan weights to update, in one message (once a day)
+  try {
+    const kv = env.OAUTH_KV as unknown as KvLike;
+    if (await digestDue(kv, now)) await notifyDigest(env, kv, now);
+  } catch {
+    // a courtesy message: the job goes on
   }
   return { outcome: reports.length ? "done" : "not_due", sync, reports };
 }
@@ -1235,8 +1232,6 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
         const sent = await sendTelegram(env, linkify(text, await siteOrigin(kv)), reportButtons(text, await siteOrigin(kv)) ?? undefined);
         status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
         if (sent.ok) {
-      await notifyPlanUpdates(env, kv, now);
-      await askExerciseQuestions(env, kv, now);
     }
       }
       return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
