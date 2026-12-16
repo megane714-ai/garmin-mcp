@@ -50,6 +50,8 @@ import {
 } from "./weekly-report";
 import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedDetails, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
+import { currentPlanUpdates } from "./home";
+import { describePlanUpdate, planUpdateKey, planUpdateValue } from "./plan-updates";
 import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
 import { describeRead, evaluateBodyComp, extractBodyComp, loadBodyComps, normalizeBodyComp, saveBodyComp, type BodyComp } from "./bodycomp";
 
@@ -530,6 +532,32 @@ export async function askExerciseQuestions(env: BotEnv, kv: KvLike, now: Date, c
   }
 }
 
+const PLAN_NOTICE_KEY = "tg:planupd";
+
+/** After a report: tells which Garmin plans show an old weight (once per change, not in every report). */
+export async function notifyPlanUpdates(env: BotEnv, kv: KvLike, now: Date, call?: TgCall): Promise<number> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return 0;
+  try {
+    const updates = await currentPlanUpdates(kv, now);
+    let told: Record<string, string> = {};
+    try {
+      told = JSON.parse((await kv.get(PLAN_NOTICE_KEY)) ?? "{}") as Record<string, string>;
+    } catch {
+      told = {};
+    }
+    const fresh = updates.filter((u) => told[planUpdateKey(u)] !== planUpdateValue(u));
+    if (!fresh.length) return 0;
+    const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
+    const origin = await siteOrigin(kv);
+    await send(ctx, `プランの重量を更新してください。\nGarmin Connectのプランは、実績が自動では反映されないため、次回も古い重量が出ます。\n\n${fresh.slice(0, 8).map(describePlanUpdate).join("\n")}${fresh.length > 8 ? `\nほか${fresh.length - 8}件` : ""}`, origin ? { inline_keyboard: [[{ text: "ホームで成績を見る", url: `${origin}/report/home` }]] } : undefined);
+    for (const u of fresh) told[planUpdateKey(u)] = planUpdateValue(u);
+    await kv.put(PLAN_NOTICE_KEY, JSON.stringify(told), { expirationTtl: 90 * 86400 });
+    return fresh.length;
+  } catch {
+    return 0;
+  }
+}
+
 async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answer: (t?: string) => Promise<TgResult>): Promise<void> {
   let names: Record<string, string> = {};
   try {
@@ -701,6 +729,7 @@ async function showBodyComp(ctx: Ctx): Promise<void> {
 // ---------------------------------------------------------------- Links
 
 const LINKS: [string, string][] = [
+  ["ホーム（成績の一覧）", "/report/home"],
   ["送信の設定", "/report/settings"],
   ["提案", "/report/suggest"],
   ["目標", "/report/goals"],
