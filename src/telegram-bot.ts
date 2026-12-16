@@ -52,7 +52,7 @@ import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSu
 import { japanTime } from "./report-settings";
 import { currentInsights, currentPlanUpdates } from "./home";
 import { describeRecord } from "./insights";
-import { applyAnswer, exerciseState, HOLD_DAYS, pendingQuestions, questionFor } from "./questions";
+import { applyAnswer, describeQuestion, exerciseState, HOLD_DAYS, pendingQuestions, questionFor } from "./questions";
 import { describePlanUpdate, planUpdateKey, planUpdateValue } from "./plan-updates";
 import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
 import { describeRead, evaluateBodyComp, extractBodyComp, loadBodyComps, normalizeBodyComp, saveBodyComp, type BodyComp } from "./bodycomp";
@@ -463,7 +463,10 @@ async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number>
     await ctx.kv.put(askedKey, today, { expirationTtl: 10 * 86400 });
     await rememberNames(ctx.kv, [a.exercise]);
     const code = nameCode(a.exercise);
-    if (q === "hd") {
+    if (q === "wu") {
+      const question = describeQuestion(a, "wu", state);
+      await send(ctx, question.text, { inline_keyboard: [question.options.map((o) => ({ text: o.label, callback_data: `ex:wu:${code}:${o.value}` }))] });
+    } else if (q === "hd") {
       await send(ctx, `「${a.exercise}」の、重量の据え置き期間が終わりました（${a.currentWeightKg}kg、全セット${a.repRange[1]}回）。\n重量を上げてよいですか？`, {
         inline_keyboard: [[{ text: "上げる", callback_data: `ex:hd:${code}:0` }, { text: "もう4週間据え置く", callback_data: `ex:hd:${code}:1` }]],
       });
@@ -607,7 +610,7 @@ async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answe
   if (done === null) return void (await answer("重量が見つかりませんでした"));
   await answer("記録しました");
   await editDone(ctx, query, done);
-  if (part[1] === "rp") await askAbout(ctx, name, true); // the next question for the same exercise, if any
+  if (part[1] === "rp" || part[1] === "wu") await askAbout(ctx, name, true); // the next question for the same exercise, if any
 }
 
 // ---------------------------------------------------------------- Body composition sheet (photo)
