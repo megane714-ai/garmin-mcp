@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { handleHome } from "./home";
+import { appPage, handleHome, sessionCookie, sessionValid } from "./home";
 import { extractCondition, hasCondition, saveCondition } from "./recovery";
 import { askExerciseQuestions, notifyPlanUpdates, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
@@ -643,21 +643,8 @@ async function sameText(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-const NAV = `<p style="font-size:14px"><a href="/report/home">ホーム</a> ・ <a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/suggest">提案</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/plan">来週の予定</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
-
 function page(title: string, body: string, status = 200): Response {
-  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:1rem;line-height:1.6}input,textarea,button{font-size:16px;padding:.6rem;width:100%;box-sizing:border-box;margin:.3rem 0}pre{white-space:pre-wrap;background:#f2f2f2;color:#111;padding:.7rem;border-radius:6px;font-size:14px}td,th{padding:.3rem;border-bottom:1px solid #ccc;text-align:left;font-size:14px}input.n{width:4rem;padding:.3rem}input.k{width:1.4rem;height:1.4rem;margin:0}fieldset{margin:1rem 0;border:1px solid #bbb;border-radius:8px}legend{font-weight:bold}</style></head><body>${NAV}<h1>${escapeHtml(title)}</h1>${body}</body></html>`;
-  return new Response(html, {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    },
-  });
+  return appPage(title, body, status);
 }
 
 const note = (text: string): string => (text ? `<p><strong>${escapeHtml(text)}</strong></p>` : "");
@@ -949,20 +936,23 @@ const PLAN_PROBES: { label: string; path: string; params?: Record<string, string
   { label: "トレーニングプラン", path: "/trainingplan-service/trainingplan/list" },
 ];
 
-async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike): Promise<Response> {
+async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike, state: { signedIn: boolean; passwordAccepted: boolean }): Promise<Response> {
   const form = (text = "", out = ""): Response =>
     page("Garminのプランの診断", `${note(text)}<p>時計のプラン（ワークアウト）の中身が、読めるかを調べます。読み取りだけで、何も変更しません。</p>${out}<form method="post" action="/report/diag">${PASSWORD_FIELD}<button>診断する</button></form>`);
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   if (request.method === "GET") return form();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
-  const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
-  if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
-  const data = await request.formData();
-  if (!(await sameText(String(data.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
-    await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
-    return form("パスワードが違います。");
+  if (!state.signedIn) {
+    const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
+    if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
+    const data = await request.formData();
+    if (!(await sameText(String(data.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
+      await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
+      return form("パスワードが違います。");
+    }
+    await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
+    state.passwordAccepted = true;
   }
-  await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
   const garmin = garminFor(env);
   const rows: string[] = [];
   for (const probe of PLAN_PROBES) {
@@ -983,6 +973,22 @@ async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike): Promis
  * Anything that changes or runs something needs the admin password (locked for 15 minutes after 5 wrong ones).
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
+  const now = new Date();
+  const password = env.MCP_ADMIN_PASSWORD;
+  // signed in on the app screen (or earlier on one of these pages): no password box, no password question
+  const signedIn = !!password && (await sessionValid(request.headers.get("Cookie"), password, now));
+  const state = { signedIn, passwordAccepted: false };
+  const response = await adminRoutes(request, env, kvBinding, state);
+  if (!response || !password || response.headers.get("Content-Type")?.startsWith("text/html") !== true) return response;
+  if (!signedIn && !state.passwordAccepted) return response;
+  const headers = new Headers(response.headers);
+  let html = await response.text();
+  if (signedIn) html = html.split(PASSWORD_FIELD).join("");
+  if (!signedIn && state.passwordAccepted) headers.append("Set-Cookie", await sessionCookie(password, now));
+  return new Response(html, { status: response.status, headers });
+}
+
+async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLike, state: { signedIn: boolean; passwordAccepted: boolean }): Promise<Response | null> {
   const path = new URL(request.url).pathname;
   const home = await handleHome(request, env, kvBinding, new Date(), {
     refreshCondition: async (at) => {
@@ -991,7 +997,7 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
     },
   });
   if (home) return home;
-  if (path === "/report/diag") return diagnose(request, env, kvBinding);
+  if (path === "/report/diag") return diagnose(request, env, kvBinding, state);
   if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding, undefined, new Date(), { refreshSuggestions: async () => void (await gatherFacts(env, new Date())) });
   if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan", "/report/suggest", "/telegram/setup"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
@@ -1004,14 +1010,17 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
   if (request.method === "GET") return show();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
 
-  const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
-  if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
   const form = await request.formData();
-  if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
-    await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
-    return show("パスワードが違います。");
+  if (!state.signedIn) {
+    const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
+    if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
+    if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
+      await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
+      return show("パスワードが違います。");
+    }
+    await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
+    state.passwordAccepted = true;
   }
-  await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
 
   if (path === "/telegram/setup") {
     const result = await registerWebhook(env, kv, new URL(request.url).origin);
