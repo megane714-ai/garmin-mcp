@@ -1467,7 +1467,7 @@ export function buildUserPrompt(facts: ReportFacts | DailyFacts): string {
   return facts.kind === "daily" ? `次の事実から、今日の日報を書いてください。\n\n${JSON.stringify(facts)}` : `次の事実から、今週の週報を書いてください。\n\n${JSON.stringify(facts)}`;
 }
 
-const ACTION_LABEL: Record<Action, string> = {
+export const ACTION_LABEL: Record<Action, string> = {
   increase: "重量アップ",
   add_reps: "回数を伸ばす",
   hold: "据え置き",
