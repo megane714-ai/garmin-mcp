@@ -22,7 +22,7 @@ import { askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
-import { groupByPlan, planUpdates, withAdvice, type PlanUpdate, describePlanUpdate } from "./plan-updates";
+import { ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
 import { estimateRecovery, latestCondition, type Condition } from "./recovery";
 import {
   ACTION_LABEL,
@@ -85,6 +85,8 @@ export interface Data {
   named: StoredWorkout[];
   advice: ExerciseAdvice[];
   updates: PlanUpdate[];
+  /** Notices the person dismissed (done on the watch) or switched off. */
+  acks: PlanAcks;
   condition: Condition | null;
   recovery: ReturnType<typeof estimateRecovery>;
   progress: ReturnType<typeof groupProgress>;
@@ -177,6 +179,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
       // the saved one (or none) is shown
     }
   }
+  const acks = await loadPlanAcks(kv);
   const bodyStamp = await kv.get("body:home:at");
   if (hooks.refreshBody && (!bodyStamp || now.getTime() - Date.parse(bodyStamp) > 3 * 3600 * 1000)) {
     await kv.put("body:home:at", now.toISOString(), { expirationTtl: 86400 });
@@ -210,7 +213,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     split,
     named,
     advice,
-    updates: withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60))), advice),
+    updates: visibleUpdates(withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60))), advice), acks),
+    acks,
     condition,
     recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides),
     progress: groupProgress(split.filter((w) => w.date >= weekStart), targets),
@@ -580,11 +584,23 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div>` : ""}</div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
-  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${rows}</details>`;
+  const planMute = `<div style="margin-top:8px">${postForm({ action: "plan-ack", mode: "mute-plan", plan }, "このプランは今後、通知しない", "ghost")}</div>`;
+  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${rows}${planMute}</details>`;
+}
+
+function mutedList(d: Data): string {
+  const rows = [
+    ...d.acks.mutedPlans.map((plan) => ({ label: `${plan}（プラン全体）`, form: postForm({ action: "plan-ack", mode: "unmute-plan", plan }, "通知を再開", "ghost") })),
+    ...d.acks.muted.map((k) => {
+      const [plan, ...rest] = k.split("|");
+      return { label: `${plan}／${rest.join("|")}`, form: postForm({ action: "plan-ack", mode: "unmute", plan: plan ?? "", exercise: rest.join("|") }, "通知を再開", "ghost") };
+    }),
+  ];
+  return rows.length ? `<h2>通知を止めているもの</h2>${rows.map((r) => `<div class="card"><div>${escapeHtml(r.label)}</div>${r.form}</div>`).join("")}` : "";
 }
 
 function tabPlan(d: Data): string {
@@ -598,7 +614,7 @@ function tabPlan(d: Data): string {
     : `<div class="card"><span class="up-t">✔</span> 更新が必要なプランはありません。</div>`;
   return `${banner}
 <h2>時計のプラン</h2><div class="card sub">時計のプランの中身は、Garminから直接は読めません。そのため、各プランは「直近の記録」から再現しています（休憩時間は、記録された平均です）。</div>${sheets || `<div class="card sub">記録がありません。</div>`}
-<h2>今週の残り</h2><div class="card">${progressBars(d)}</div>
+<h2>今週の残り</h2><div class="card">${progressBars(d)}</div>${mutedList(d)}
 <div class="links" style="margin-top:12px"><a href="/report/targets">部位の目標</a><a href="/report/exercises">種目の設定</a><a href="/report/plan">いつもの予定</a><a href="/report/suggest">提案を見る</a></div>`;
 }
 
@@ -637,6 +653,7 @@ function tabSettings(): string {
 ${group("トレーニングの設定", [
     ["部位の目標", "部位ごとの週のセット数と、回数", "/report/targets"],
     ["種目の設定", "レストポーズ、回数の幅、マシンの上限、重量の据え置き", "/report/exercises"],
+    ["種目名の対応", "時計の種目名と、実際にやった種目が違うとき（似た種目で登録している場合）", "/report/exercises#subs"],
     ["来週の予定", "忙しい時間帯、ジムの日、いつもの予定", "/report/plan"],
     ["目標", "長期・中期・短期の目標", "/report/goals"],
     ["提案", "AIの目標・セット数の提案を、採用する", "/report/suggest"],
@@ -679,7 +696,7 @@ export async function currentPlanUpdates(kv: KvLike, now: Date): Promise<PlanUpd
   const today = japanTime(now).date;
   const [raw, aliases, overrides, settings] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv), loadExerciseSettings(kv)]);
   const named = applyAliases(raw, aliases);
-  return withAdvice(planUpdates(named), adviseExercises(splitMixedWorkouts(named, overrides), settings, today));
+  return visibleUpdates(withAdvice(planUpdates(named), adviseExercises(splitMixedWorkouts(named, overrides), settings, today)), await loadPlanAcks(kv));
 }
 
 /** Handles the app screen, its manifest and its icon. */
@@ -714,6 +731,11 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     }
     const action = String(form.get("action") ?? "");
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
+    if (action === "plan-ack") {
+      const mode = String(form.get("mode") ?? "") as AckMode;
+      if (["done", "mute", "mute-plan", "unmute", "unmute-plan"].includes(mode)) await ackPlanUpdate(kv, mode, String(form.get("plan") ?? "").slice(0, 80), String(form.get("exercise") ?? "").slice(0, 80), String(form.get("value") ?? "").slice(0, 40));
+      return new Response(null, { status: 303, headers: { Location: "/report/home?tab=plan", "Cache-Control": "no-store" } });
+    }
     if (action === "coach-brief") {
       const text = await ensureBrief(env, kv, now, true, hooks.ai);
       return new Response(null, { status: 303, headers: { Location: "/report/home" + (text ? "" : "?tab=coach&msg=" + encodeURIComponent("AIが今は使えません。少し待って、もう一度試してください。")), "Cache-Control": "no-store" } });
