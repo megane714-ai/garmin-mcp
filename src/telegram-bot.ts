@@ -534,6 +534,8 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
     const lines = ["確認があります。"];
     if (questions.length) lines.push(`・種目の確認：${questions.length}件（ホームでボタンを押すだけです）`);
     if (fresh.length) lines.push(`・プランの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
+    const brief = await kv.get(`coach:brief:${today}`);
+    if (brief) lines.push(`\n今日の一言：${brief}`);
     await send(ctx, lines.join("\n"), origin ? { inline_keyboard: [[{ text: "ホームを開く", url: `${origin}/report/home` }]] } : undefined);
     for (const u of fresh) told[planUpdateKey(u)] = planUpdateValue(u);
     await kv.put(PLAN_NOTICE_KEY, JSON.stringify(told), { expirationTtl: 90 * 86400 });
