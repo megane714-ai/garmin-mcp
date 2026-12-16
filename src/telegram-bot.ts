@@ -51,6 +51,7 @@ import {
 import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedDetails, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
 import { currentPlanUpdates } from "./home";
+import { applyAnswer, exerciseState, HOLD_DAYS, pendingQuestions, questionFor } from "./questions";
 import { describePlanUpdate, planUpdateKey, planUpdateValue } from "./plan-updates";
 import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
 import { describeRead, evaluateBodyComp, extractBodyComp, loadBodyComps, normalizeBodyComp, saveBodyComp, type BodyComp } from "./bodycomp";
@@ -425,7 +426,6 @@ async function makeShortGoal(ctx: Ctx): Promise<void> {
 
 const ASK_KEY = "tg:ask";
 const MAX_QUESTIONS_PER_RUN = 3;
-const HOLD_DAYS = 28;
 
 /** Short stable code for an exercise name (callback data is limited to 64 bytes). */
 function nameCode(name: string): string {
@@ -444,30 +444,6 @@ async function rememberNames(kv: KvLike, names: string[]): Promise<void> {
   for (const n of names) map[nameCode(n)] = n;
   const keep = Object.entries(map).slice(-80);
   await kv.put(ASK_KEY, JSON.stringify(Object.fromEntries(keep)), { expirationTtl: 30 * 86400 });
-}
-
-interface ExerciseState {
-  advice: ExerciseAdvice[];
-  settings: ExerciseSettings;
-  machineLike: Set<string>;
-}
-
-async function exerciseState(kv: KvLike, today: string): Promise<ExerciseState> {
-  const workouts = await loadWorkoutsNamed(kv, shiftDate(today, -21));
-  const settings = await loadExerciseSettings(kv);
-  const machineLike = new Set<string>();
-  for (const w of workouts) if (w.source === "manual" || w.venue === "gym") for (const e of w.exercises) machineLike.add(e.exercise);
-  return { advice: adviseExercises(workouts, settings, today), settings, machineLike };
-}
-
-/** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
-function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): "rp" | "mx" | "hd" | null {
-  if (a.lastDate < shiftDate(today, -7)) return null;
-  const setting = state.settings[a.exercise] ?? {};
-  if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
-  if (!setting.rpAsked && setting.style === undefined) return "rp";
-  if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
-  return null;
 }
 
 async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number> {
@@ -532,6 +508,42 @@ export async function askExerciseQuestions(env: BotEnv, kv: KvLike, now: Date, c
   }
 }
 
+const DIGEST_KEY = "tg:digest";
+
+/**
+ * One message in the morning instead of many: how many questions wait in the app, and which plans got new weights.
+ * The questions are answered with buttons on the home screen. Sent at most once a day, and only when there is something to say.
+ */
+export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: TgCall): Promise<boolean> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  try {
+    const today = japanTime(now).date;
+    if ((await kv.get(DIGEST_KEY)) === today) return false;
+    const questions = await pendingQuestions(kv, today);
+    const updates = await currentPlanUpdates(kv, now);
+    let told: Record<string, string> = {};
+    try {
+      told = JSON.parse((await kv.get(PLAN_NOTICE_KEY)) ?? "{}") as Record<string, string>;
+    } catch {
+      told = {};
+    }
+    const fresh = updates.filter((u) => told[planUpdateKey(u)] !== planUpdateValue(u));
+    if (!questions.length && !fresh.length) return false;
+    const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
+    const origin = await siteOrigin(kv);
+    const lines = ["確認があります。"];
+    if (questions.length) lines.push(`・種目の確認：${questions.length}件（ホームでボタンを押すだけです）`);
+    if (fresh.length) lines.push(`・プランの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
+    await send(ctx, lines.join("\n"), origin ? { inline_keyboard: [[{ text: "ホームを開く", url: `${origin}/report/home` }]] } : undefined);
+    for (const u of fresh) told[planUpdateKey(u)] = planUpdateValue(u);
+    await kv.put(PLAN_NOTICE_KEY, JSON.stringify(told), { expirationTtl: 90 * 86400 });
+    await kv.put(DIGEST_KEY, today, { expirationTtl: 3 * 86400 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const PLAN_NOTICE_KEY = "tg:planupd";
 
 /** After a report: tells which Garmin plans show an old weight (once per change, not in every report). */
@@ -568,47 +580,8 @@ async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answe
   const name = names[part[2] ?? ""];
   const today = japanTime(ctx.now).date;
   if (!name) return void (await answer("もう一度、「種目」と送ってください"));
-  const state = await exerciseState(ctx.kv, today);
-  const advice = state.advice.find((a) => a.exercise === name);
-  const current = { ...(state.settings[name] ?? {}) };
-  let done: string;
-  if (part[1] === "rp") {
-    current.rpAsked = true;
-    delete current.style;
-    if (part[3] === "1") current.style = "restpause";
-    if (part[3] === "2") current.holdUntil = shiftDate(today, HOLD_DAYS);
-    done =
-      part[3] === "1"
-        ? `✅「${name}」は、レストポーズ使用として記録しました。重量アップは提案しません。`
-        : part[3] === "2"
-          ? `✅「${name}」は、ストレートセットのまま、${current.holdUntil}まで重量を据え置きます。期限が来たら、もう一度聞きます。`
-          : `✅「${name}」は、ストレートセットとして記録しました。`;
-  } else if (part[1] === "hd") {
-    if (part[3] === "1") {
-      current.holdUntil = shiftDate(today, HOLD_DAYS);
-      done = `✅「${name}」は、${current.holdUntil}まで、重量を据え置きます。`;
-    } else {
-      delete current.holdUntil;
-      done = `✅「${name}」の据え置きを解除しました。条件を満たせば、重量アップを提案します。`;
-    }
-  } else if (part[1] === "sw") {
-    // switch a rest-pause exercise (set earlier) to "straight sets, weight held"
-    delete current.style;
-    current.rpAsked = true;
-    current.holdUntil = shiftDate(today, HOLD_DAYS);
-    done = `✅「${name}」を、ストレートセットで、${current.holdUntil}まで重量を据え置く設定に切り替えました。`;
-  } else {
-    const weight = advice?.currentWeightKg ?? null;
-    if (weight === null) return void (await answer("重量が見つかりませんでした"));
-    if (part[3] === "1") {
-      current.maxWeightKg = weight;
-      done = `✅「${name}」は、${weight}kgをマシンの上限として記録しました。この重量では、重量アップを提案しません。`;
-    } else {
-      current.maxCheckedKg = weight;
-      done = `✅「${name}」は、まだ上げられる、として記録しました。${weight}kgより重くなるまで、確認しません。`;
-    }
-  }
-  await saveExerciseSettings(ctx.kv, { ...state.settings, [name]: current });
+  const done = await applyAnswer(ctx.kv, today, name, part[1] ?? "", part[3] ?? "");
+  if (done === null) return void (await answer("重量が見つかりませんでした"));
   await answer("記録しました");
   await editDone(ctx, query, done);
   if (part[1] === "rp") await askAbout(ctx, name, true); // the next question for the same exercise, if any
