@@ -21,7 +21,9 @@ import { extractCondition, hasCondition, saveCondition } from "./recovery";
 import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { digestDue, isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
-import { recentBodyComposition, type TanitaEnv } from "./tanita";
+import { fetchWeighings, recentBodyComposition, type TanitaEnv } from "./tanita";
+import { loadBodyComps } from "./bodycomp";
+import { bodyBaseline, dailyReadings, keepHomeReadings, loadHomeReadings } from "./body-baseline";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 import {
   buildDailyFacts,
@@ -364,13 +366,19 @@ async function collectBody(env: ReportJobEnv): Promise<Json | null> {
       const values = rows.map((r) => r[field]).filter((v): v is number => typeof v === "number");
       return values.length ? Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 100) / 100 : null;
     };
+    const kv = env.OAUTH_KV as unknown as KvLike;
     const latest = days[days.length - 1]!;
     const lastDate = String(latest.date);
     const thisWeek = days.filter((d) => String(d.date) > addDays(lastDate, -7));
     const before = days.filter((d) => String(d.date) <= addDays(lastDate, -7));
     const weight = latest.weightKg as number;
-    const fat = typeof latest.bodyFatPercent === "number" ? latest.bodyFatPercent : null;
     const diff = (a: number | null, b: number | null): number | null => (a !== null && b !== null ? Math.round((a - b) * 100) / 100 : null);
+    // the high-accuracy sheet is the baseline for everything except weight: the home scale's body fat is shifted by the offset seen when both were measured
+    const homeReadings = await keepHomeReadings(kv, dailyReadings(days as { date: string; weightKg?: unknown; bodyFatPercent?: unknown }[]));
+    const baseline = bodyBaseline(await loadBodyComps(kv), homeReadings, lastDate);
+    const shift = baseline?.source === "adjusted" ? baseline.offsetPoints ?? 0 : 0;
+    const shifted = (v: number | null): number | null => (v === null ? null : Math.round((v + shift) * 10) / 10);
+    const fat = baseline && baseline.bodyFatPercent !== null ? baseline.bodyFatPercent : typeof latest.bodyFatPercent === "number" ? latest.bodyFatPercent : null;
     return {
       latest: {
         date: lastDate,
@@ -379,11 +387,17 @@ async function collectBody(env: ReportJobEnv): Promise<Json | null> {
         fatMassKg: fat === null ? null : Math.round(weight * fat) / 100,
         leanMassKgCalculated: fat === null ? null : Math.round(weight * (100 - fat)) / 100,
       },
-      weekAverage: { weightKg: avg(thisWeek, "weightKg"), bodyFatPercent: avg(thisWeek, "bodyFatPercent"), days: thisWeek.length },
-      weekBeforeAverage: { weightKg: avg(before, "weightKg"), bodyFatPercent: avg(before, "bodyFatPercent"), days: before.length },
+      weekAverage: { weightKg: avg(thisWeek, "weightKg"), bodyFatPercent: shifted(avg(thisWeek, "bodyFatPercent")), days: thisWeek.length },
+      weekBeforeAverage: { weightKg: avg(before, "weightKg"), bodyFatPercent: shifted(avg(before, "bodyFatPercent")), days: before.length },
       weightChangeKg: diff(avg(thisWeek, "weightKg"), avg(before, "weightKg")),
       bodyFatChangePoints: diff(avg(thisWeek, "bodyFatPercent"), avg(before, "bodyFatPercent")),
-      note: "筋肉量などは取得できません。leanMassKgCalculated は 体重×(100−体脂肪率) の計算値で、筋肉・骨・水分を含みます。",
+      highAccuracy: baseline && baseline.hqDate ? { date: baseline.hqDate, muscleMassKg: baseline.muscleMassKg, offsetPoints: baseline.offsetPoints, bodyFatSource: baseline.source, ageDays: baseline.hqAgeDays } : null,
+      note:
+        baseline?.source === "adjusted"
+          ? `体重は家庭用の体組成計の値です。体脂肪率は、家庭用の値に、高精度の測定（${baseline.hqDate}）との差（${baseline.offsetPoints}ポイント）を加えた推定値です。筋肉量は${baseline.hqDate}の高精度の測定値です。leanMassKgCalculated は 体重×(100−体脂肪率) の計算値です。`
+          : baseline?.source === "sheet"
+            ? `体脂肪率は、高精度の測定（${baseline.hqDate}）の値です。体重は家庭用の値です。`
+            : "体重は家庭用の体組成計の値です。体脂肪率は家庭用の参考値で、日々のぶれがあります。筋肉量は取得できません。leanMassKgCalculated は 体重×(100−体脂肪率) の計算値で、筋肉・骨・水分を含みます。",
     };
   } catch {
     return null;
@@ -1007,6 +1021,9 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
     refreshCondition: async (at) => {
       const date = japanTime(at).date;
       await keepCondition(kvBinding, date, await collectDailyRecovery(env, date), at);
+    },
+    refreshBody: async (at) => {
+      await keepHomeReadings(kvBinding, dailyReadings(await fetchWeighings(kvBinding, env, new Date(at.getTime() - 44 * 86400000), at)));
     },
   });
   if (home) return home;
