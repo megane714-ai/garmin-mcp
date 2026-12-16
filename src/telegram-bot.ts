@@ -50,7 +50,8 @@ import {
 } from "./weekly-report";
 import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedDetails, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
-import { currentPlanUpdates } from "./home";
+import { currentInsights, currentPlanUpdates } from "./home";
+import { describeRecord } from "./insights";
 import { applyAnswer, exerciseState, HOLD_DAYS, pendingQuestions, questionFor } from "./questions";
 import { describePlanUpdate, planUpdateKey, planUpdateValue } from "./plan-updates";
 import { addGoalSuggestion, longGoalFromBodyComp, weeklySessions } from "./auto-suggest";
@@ -528,18 +529,31 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
       told = {};
     }
     const fresh = updates.filter((u) => told[planUpdateKey(u)] !== planUpdateValue(u));
-    if (!questions.length && !fresh.length) return false;
+    let insights: Awaited<ReturnType<typeof currentInsights>> = { records: [], deload: { suggest: false, stalled: [], badDays: 0, message: null } };
+    try {
+      insights = await currentInsights(kv, now);
+    } catch {
+      // the notice goes without them
+    }
+    const toldRecords = (await kv.get("tg:records")) ?? "";
+    const newRecords = insights.records.filter((r) => !toldRecords.split("|").includes(`${r.exercise}@${r.date}`));
+    const deloadDue = insights.deload.suggest && (await kv.get("tg:deload")) !== weekKey(today);
+    if (!questions.length && !fresh.length && !newRecords.length && !deloadDue) return false;
     const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
     const origin = await siteOrigin(kv);
     const lines = ["確認があります。"];
     if (questions.length) lines.push(`・種目の確認：${questions.length}件（ホームでボタンを押すだけです）`);
     if (fresh.length) lines.push(`・プランの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
+    if (newRecords.length) lines.push(`・自己ベスト更新：${newRecords.length}種目\n${newRecords.slice(0, 3).map(describeRecord).join("\n")}`);
+    if (deloadDue && insights.deload.message) lines.push(`・軽い週の提案：詳しくはホームで`);
     const brief = await kv.get(`coach:brief:${today}`);
     if (brief) lines.push(`\n今日の一言：${brief}`);
     await send(ctx, lines.join("\n"), origin ? { inline_keyboard: [[{ text: "ホームを開く", url: `${origin}/report/home` }]] } : undefined);
     for (const u of fresh) told[planUpdateKey(u)] = planUpdateValue(u);
     await kv.put(PLAN_NOTICE_KEY, JSON.stringify(told), { expirationTtl: 90 * 86400 });
     await kv.put(DIGEST_KEY, today, { expirationTtl: 3 * 86400 });
+    if (newRecords.length) await kv.put("tg:records", [...toldRecords.split("|").filter(Boolean), ...newRecords.map((r) => `${r.exercise}@${r.date}`)].slice(-40).join("|"), { expirationTtl: 30 * 86400 });
+    if (deloadDue) await kv.put("tg:deload", weekKey(today), { expirationTtl: 14 * 86400 });
     return true;
   } catch {
     return false;
@@ -547,6 +561,13 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
 }
 
 const PLAN_NOTICE_KEY = "tg:planupd";
+
+/** The Monday of the week, so a suggestion is sent once a week at most. */
+const weekKey = (date: string): string => {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return d.toISOString().slice(0, 10);
+};
 
 /** After a report: tells which Garmin plans show an old weight (once per change, not in every report). */
 export async function notifyPlanUpdates(env: BotEnv, kv: KvLike, now: Date, call?: TgCall): Promise<number> {
