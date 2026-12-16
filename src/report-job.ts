@@ -750,7 +750,7 @@ ${PASSWORD_FIELD}
     .map((name, i) => `<tr><td>${escapeHtml(name)}<input type="hidden" name="so_${i}" value="${escapeHtml(name)}"></td><td><input name="sn_${i}" list="known-names" value="${escapeHtml(aliases[aliasKey(name)] ?? "")}" placeholder="そのまま" style="font-size:16px"></td></tr>`)
     .join("");
   const subForm = rawNames.length
-    ? `<h2>似た種目で登録している場合</h2>
+    ? `<h2 id="subs">似た種目で登録している場合</h2>
 <p style="font-size:14px">時計に同じ種目がなく、似た種目で登録しているときは、実際にやった種目名を入れます（例：リーニング・ダンベル・サイドレイズ → インクライン・ダンベル・サイドレイズ）。過去の記録も、まとめて同じ種目として数えます。空にすると、元に戻ります。</p>
 <datalist id="known-names">${names.map((n) => `<option value="${escapeHtml(n)}">`).join("")}</datalist>
 <form method="post" action="/report/exercises">
