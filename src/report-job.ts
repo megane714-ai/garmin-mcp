@@ -1210,6 +1210,8 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
       const setting: ExerciseSettings[string] = {};
       if (old.rpAsked) setting.rpAsked = true; // answers given in Telegram are kept
       if (old.maxCheckedKg !== undefined) setting.maxCheckedKg = old.maxCheckedKg;
+      if (old.wuAsked) setting.wuAsked = true;
+      if (old.warmupSets !== undefined) setting.warmupSets = old.warmupSets;
       if (form.get(`rp_${i}`) === "1") setting.style = "restpause";
       if (Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 50 && min < max && (min !== defaultRepRange(name)[0] || max !== defaultRepRange(name)[1])) {
         setting.repMin = min;
