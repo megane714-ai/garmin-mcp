@@ -18,7 +18,7 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
-import { addProposals, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
@@ -252,7 +252,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   // a new high-accuracy measurement: look at the goals again, once
   try {
     const review = await loadReview(kv);
-    if (result.baseline?.hqDate && review?.hqDate !== result.baseline.hqDate) {
+    if (result.baseline && (review?.hqDate !== (result.baseline.hqDate ?? null) || review?.goalKey !== goalKeyOf(result))) {
       await reviewGoals(kv, result, now);
       result.coach.pending = (await loadProposals(kv)).filter((p) => p.status === "pending");
     }
@@ -683,6 +683,8 @@ function nowCard(d: Data): string {
 }
 
 /** Checks the long goal against the body now (code, no AI) and puts what should change in front of the person as proposals. */
+const goalKeyOf = (d: Data): string => `${d.goals.long?.targetWeightKg ?? ""}|${d.goals.long?.targetBodyFatPercent ?? ""}|${d.goals.long?.endDate ?? ""}`;
+
 export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<string> {
   const proposals: Proposal[] = [];
   const at = now.toISOString();
@@ -693,10 +695,11 @@ export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<strin
   } else if (a && a.verdict !== "realistic" && a.alternative && d.goals.long) {
     proposals.push({ id: id(0), kind: "long_goal", kg: a.alternative.weightKg, bodyFat: a.alternative.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの体（体重${a.now.weightKg}kg・体脂肪率${a.now.bodyFatPercent}%）から、同じ日付で、無理なく届く目安です。`, status: "pending", createdAt: at });
   }
-  const s = suggestPhase(d.baseline);
+  await dismissPending(kv, ["phase", "long_goal"]);
+  const s = suggestPhase(d.baseline, d.goals.long?.targetBodyFatPercent);
   if (s && s.phase !== d.phase?.phase) proposals.push({ id: id(1), kind: "phase", phase: s.phase, reason: s.reason, status: "pending", createdAt: at });
   if (proposals.length) await addProposals(kv, proposals);
-  await saveReview(kv, { date: d.today, lines: a?.lines ?? [], verdict: a?.verdict ?? null, hqDate: d.baseline?.hqDate ?? null });
+  await saveReview(kv, { date: d.today, lines: a?.lines ?? [], verdict: a?.verdict ?? null, hqDate: d.baseline?.hqDate ?? null, goalKey: goalKeyOf(d) });
   if (!d.baseline) return "体の記録がまだ足りないため、見直せませんでした。";
   if (!d.goals.long?.targetWeightKg || !d.goals.long?.targetBodyFatPercent) return proposals.length ? "見直しました。承認待ちの提案があります。" : "長期目標に、体重と体脂肪率が入っていないため、数値の判定はできませんでした。";
   return proposals.length ? "見直しました。承認待ちの提案があります。" : "見直しました。いまの目標のままで問題ありません。";
