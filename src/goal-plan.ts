@@ -42,6 +42,8 @@ export interface Assessment {
   endDateForSameTargets: string | null;
   /** Same date, targets that are reachable. */
   alternative: { weightKg: number; bodyFatPercent: number } | null;
+  /** When the goal would lose lean mass: the same body fat and date, with the lean mass kept (and a little gained). */
+  leanKeeping: { weightKg: number; bodyFatPercent: number } | null;
   lines: string[];
 }
 
@@ -84,18 +86,21 @@ export function assessBodyGoal(body: Baseline | null, goal: Goal | null | undefi
   const altF = Math.max(gFat, comfortFat) / altW;
   const alternative = verdict === "realistic" ? null : { weightKg: round1(altW), bodyFatPercent: round1(altF * 100) };
 
+  const keepGain = Math.min(1, LEAN_GAIN_COMFORT_PER_WEEK * weeks * 0.5);
+  const keepW = (lean + keepGain) / (1 - gF / 100);
+  const leanKeeping = leanChange < -0.5 && keepW - W > -(FAT_LOSS_COMFORT * W * weeks) ? { weightKg: round1(keepW), bodyFatPercent: gF } : null;
   const lines: string[] = [];
   lines.push(`今：体重${round1(W)}kg・体脂肪率${round1(f)}%（除脂肪${round1(lean)}kg・脂肪${round1(fat)}kg）。目標：体重${gW}kg・体脂肪率${gF}%（除脂肪${round1(gLean)}kg・脂肪${round1(gFat)}kg）。`);
   lines.push(`この目標は、脂肪${fatChange <= 0 ? `${round1(-fatChange)}kg減` : `${round1(fatChange)}kg増`}、除脂肪${leanChange >= 0 ? `${round1(leanChange)}kg増` : `${round1(-leanChange)}kg減`}を意味します（体重と体脂肪率の2つで、除脂肪量が決まります）。`);
-  lines.push(`残り${Math.round(weeks)}週間だと、脂肪は週${round2(lossPerWeek)}kg（体重の${round2(lossPct * 100)}%）、除脂肪は月${round1(gainPerWeek * 4.345)}kgのペースが必要です。`);
+  if (lossPerWeek > 0 || gainPerWeek > 0) lines.push(`残り${Math.round(weeks)}週間だと、${lossPerWeek > 0 ? `脂肪は週${round2(lossPerWeek)}kg（体重の${round2(lossPct * 100)}%）` : ""}${lossPerWeek > 0 && gainPerWeek > 0 ? "、" : ""}${gainPerWeek > 0 ? `除脂肪は月${round1(gainPerWeek * 4.345)}kg` : ""}のペースが必要です。`);
   lines.push(verdict === "realistic" ? "判定：現実的です。" : verdict === "challenging" ? "判定：挑戦的です。食事・睡眠・トレーニングが揃えば届く範囲です。" : "判定：この期間では厳しいです。");
   if (verdict !== "realistic") {
     if (endForSame) lines.push(`同じ目標なら、無理のないペースで、${endForSame}ごろです。`);
     if (alternative) lines.push(`この日付のままなら、体重${alternative.weightKg}kg・体脂肪率${alternative.bodyFatPercent}%が、無理のない目安です。`);
   }
-  if (leanChange < -0.5) lines.push("注意：目標が、除脂肪量の減少を含んでいます。筋肥大が目的なら、体重の目標を上げたほうが整合します。");
+  if (leanChange < -0.5) lines.push(`注意：この目標は、除脂肪量が${round1(-leanChange)}kg減る計算です。筋肉を減らさず体脂肪率${gF}%にするなら、体重${leanKeeping ? leanKeeping.weightKg : round1(lean / (1 - gF / 100))}kgが目安です。`);
   if (body.stale) lines.push("注意：高精度の測定から4か月以上たっています。測り直すと、判定が正確になります。");
-  return { verdict, weeks: round1(weeks), now: { weightKg: W, bodyFatPercent: f, leanKg: round1(lean), fatKg: round1(fat) }, goal: { weightKg: gW, bodyFatPercent: gF, leanKg: round1(gLean), fatKg: round1(gFat) }, fatChangeKg: round1(fatChange), leanChangeKg: round1(leanChange), fatLossPerWeekKg: round2(lossPerWeek), fatLossPercentOfBodyPerWeek: round2(lossPct * 100), leanGainPerMonthKg: round1(gainPerWeek * 4.345), endDateForSameTargets: endForSame, alternative, lines };
+  return { verdict, weeks: round1(weeks), now: { weightKg: W, bodyFatPercent: f, leanKg: round1(lean), fatKg: round1(fat) }, goal: { weightKg: gW, bodyFatPercent: gF, leanKg: round1(gLean), fatKg: round1(gFat) }, fatChangeKg: round1(fatChange), leanChangeKg: round1(leanChange), fatLossPerWeekKg: round2(lossPerWeek), fatLossPercentOfBodyPerWeek: round2(lossPct * 100), leanGainPerMonthKg: round1(gainPerWeek * 4.345), endDateForSameTargets: endForSame, alternative, leanKeeping, lines };
 }
 
 /** The phase that fits the body now, by body fat (the coach may choose another and say why). */
