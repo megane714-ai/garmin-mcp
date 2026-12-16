@@ -120,6 +120,14 @@ export interface Proposal {
 
 const PROPOSALS_KEY = "coach:proposals";
 
+/** Withdraws open proposals of the given kinds made by the code (their reasons may be out of date). */
+export async function dismissPending(kv: KvLike, kinds: ProposalKind[], onlyCodeMade = true): Promise<void> {
+  const all = await loadProposals(kv);
+  let changed = false;
+  for (const p of all) if (p.status === "pending" && kinds.includes(p.kind) && (!onlyCodeMade || p.id.includes("g"))) { p.status = "dismissed"; changed = true; }
+  if (changed) await saveProposals(kv, all);
+}
+
 /** Adds proposals made by the code itself (the goal review), not by the AI. */
 export async function addProposals(kv: KvLike, list: Proposal[]): Promise<void> {
   const all = await loadProposals(kv);
