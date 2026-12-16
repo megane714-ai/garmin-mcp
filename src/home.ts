@@ -431,34 +431,60 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
 <h2>筋肉の回復の目安</h2><div class="card">${recoveryList(d)}<div class="sub" style="margin-top:8px">「何を、何セット行ったか」と「経過時間」から計算した<b>目安</b>です（補助的に使う筋肉は、少なめに数えています）。睡眠が6時間未満、Body Batteryが低い、HRVが乱れている日は、回復を遅めに見積もります。実際の回復には個人差があるので、感覚と合わせて使ってください。</div></div>`;
 }
 
-function tabPlan(d: Data): string {
-  const updates = d.updates.length ? d.updates.map(updateCard).join("") : `<div class="card"><span class="up-t">✔</span> 更新が必要なプランはありません。</div>`;
-  const compare = groupByPlan(d.named)
-    .slice(0, 12)
-    .map(({ plan, sessions }) => {
-      const latest = sessions[0]!;
-      const rows = latest.exercises
-        .map((e) => {
-          const sets = e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0);
-          if (!sets.length) return "";
-          const a = d.advice.find((x) => x.exercise === e.exercise);
-          const next = a && a.nextWeightKg !== null ? kgText(a.nextWeightKg) : "－";
-          const hold = d.holds.some((h) => h.exercise === e.exercise);
-          return `<tr><td>${escapeHtml(e.exercise)}</td><td>${kgText(sets[0]!.weightKg as number)}</td><td>${kgText(workingKg(e.sets) ?? (sets[0]!.weightKg as number))}</td><td><b>${next}</b>${hold ? "<br><small>据え置き中</small>" : ""}</td></tr>`;
-        })
-        .join("");
-      return `<h3>${escapeHtml(plan)}<span class="sub">　${shortDate(latest.date)}</span></h3><table class="cmp"><tr><th>種目</th><th>プラン<br><small>（推定）</small></th><th>実績</th><th>次の提案</th></tr>${rows}</table>`;
+/** "12kg×12回×3 → 11kg×12回×3": consecutive sets with the same weight and reps are one block, as the plan on the watch has them. */
+function blocksText(sets: { reps: number | null; weightKg: number | null }[]): string {
+  const blocks: { kg: number | null; reps: number; n: number }[] = [];
+  for (const s of sets) {
+    if (typeof s.reps !== "number" || s.reps <= 0) continue;
+    const last = blocks[blocks.length - 1];
+    if (last && last.kg === s.weightKg && last.reps === s.reps) last.n += 1;
+    else blocks.push({ kg: s.weightKg, reps: s.reps, n: 1 });
+  }
+  return blocks.map((x) => `${x.kg ? kgText(x.kg) : "自重"}×${x.reps}回×${x.n}`).join(" → ");
+}
+
+function restText(sets: { restSec: number | null }[]): string {
+  const rests = sets.map((s) => s.restSec).filter((v): v is number => typeof v === "number" && v > 0 && v < 600);
+  if (rests.length < 2) return "";
+  const avg = Math.round(rests.reduce((a, b) => a + b, 0) / rests.length);
+  return `休憩 平均${Math.floor(avg / 60)}:${String(avg % 60).padStart(2, "0")}`;
+}
+
+/** One watch plan as a work sheet: what the last workout did, and the weight to type into the plan next. */
+function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boolean): string {
+  const latest = sessions[0]!;
+  const rows = latest.exercises
+    .filter((e) => e.sets.some((s) => typeof s.reps === "number" && s.reps > 0))
+    .map((e) => {
+      const update = d.updates.find((u) => u.plan === plan && u.exercise === e.exercise);
+      const advice = d.advice.find((x) => x.exercise === e.exercise);
+      const now = workingKg(e.sets);
+      const hold = d.holds.some((h) => h.exercise === e.exercise);
+      const target = update ? update.newKg : advice?.action === "increase" && advice.nextWeightKg !== null ? advice.nextWeightKg : now;
+      const changed = target !== null && now !== null && target !== now;
+      const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
+      const stale = !!update || (first !== null && target !== null && target !== first);
+      const rest = restText(e.sets);
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div>` : ""}</div>`;
     })
     .join("");
-  const days = d.nextWeek.days.length
-    ? d.nextWeek.days
-        .map((x) => `<div class="day"><b>${shortDate(x.date)}（${escapeHtml(x.weekday)}）</b><br><span class="sub">${x.kind === "gym" ? "ジム" : `自宅${x.role ? ` ${x.role}` : ""}`}・${escapeHtml(x.suggestedSlot)}</span><br>${x.groups.map((g) => `${escapeHtml(g.group)}${g.targetSets}`).join(" ")}</div>`)
-        .join("")
-    : `<div class="card sub">来週の予定は、まだありません。</div>`;
-  return `<h2>プランの更新</h2>${updates}
-<h2>プランと実績の比較</h2><div class="card sub">Garminから、時計のプランの中身を直接は読めません。そのため「プラン（推定）」は、直近の記録で、最初のセットに使った重量です。</div>${compare || `<div class="card sub">記録がありません。</div>`}
-<h2>来週の予定</h2><div class="days">${days}</div>
-<div class="links" style="margin-top:12px"><a href="/report/plan">予定を変える</a><a href="/report/targets">部位の目標</a><a href="/report/exercises">種目の設定</a><a href="/report/suggest">提案を見る</a></div>`;
+  const n = d.updates.filter((u) => u.plan === plan).length;
+  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${rows}</details>`;
+}
+
+function tabPlan(d: Data): string {
+  const groups = groupByPlan(d.named).slice(0, 14);
+  const needing = new Set(d.updates.map((u) => u.plan));
+  // plans that need new weights first, then by latest workout
+  const ordered = [...groups.filter((g) => needing.has(g.plan)), ...groups.filter((g) => !needing.has(g.plan))];
+  const sheets = ordered.map((g, i) => planSheet(d, g.plan, g.sessions, i < Math.max(1, needing.size) && needing.has(g.plan) || i === 0)).join("");
+  const banner = d.updates.length
+    ? `<div class="card warn"><b>プランの更新が${d.updates.length}件あります</b><div class="sub">下のプランを開いて、「プランへ ◯kg」の重量を、Garmin Connectのプランに入力してください。</div></div>`
+    : `<div class="card"><span class="up-t">✔</span> 更新が必要なプランはありません。</div>`;
+  return `${banner}
+<h2>時計のプラン</h2><div class="card sub">時計のプランの中身は、Garminから直接は読めません。そのため、各プランは「直近の記録」から再現しています（休憩時間は、記録された平均です）。</div>${sheets || `<div class="card sub">記録がありません。</div>`}
+<h2>今週の残り</h2><div class="card">${progressBars(d)}</div>
+<div class="links" style="margin-top:12px"><a href="/report/targets">部位の目標</a><a href="/report/exercises">種目の設定</a><a href="/report/plan">いつもの予定</a><a href="/report/suggest">提案を見る</a></div>`;
 }
 
 function tabBody(d: Data): string {
