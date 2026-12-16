@@ -17,6 +17,7 @@ import { japanTime } from "./report-settings";
 import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCookie, sessionValid, shell } from "./app-frame";
 
 export { appPage, makeSession, sessionCookie, sessionValid };
+import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { groupByPlan, planUpdates, withAdvice, type PlanUpdate } from "./plan-updates";
@@ -55,6 +56,8 @@ export interface HomeEnv {
 export interface HomeHooks {
   /** Reads today's sleep / Body Battery / HRV from Garmin and keeps them (called when the saved ones are older than a few hours). */
   refreshCondition?: (now: Date) => Promise<void>;
+  /** Reads the home scale's recent weigh-ins and keeps them (called when the saved ones are older than a few hours). */
+  refreshBody?: (now: Date) => Promise<void>;
 }
 
 const jstDate = (d: Date): string => japanTime(d).date;
@@ -89,6 +92,9 @@ export interface Data {
   gymDays: number[] | null;
   /** Questions about exercises waiting for an answer (rest-pause, machine limit, end of a weight hold). */
   questions: Question[];
+  /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
+  homeReadings: HomeReading[];
+  baseline: Baseline | null;
 }
 
 function mondayOf(date: string): string {
@@ -110,7 +116,16 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
       // the saved one (or none) is shown
     }
   }
-  const [raw, aliases, overrides, settings, targets, placement, planWeek, routine, goals, body] = await Promise.all([
+  const bodyStamp = await kv.get("body:home:at");
+  if (hooks.refreshBody && (!bodyStamp || now.getTime() - Date.parse(bodyStamp) > 3 * 3600 * 1000)) {
+    await kv.put("body:home:at", now.toISOString(), { expirationTtl: 86400 });
+    try {
+      await hooks.refreshBody(now);
+    } catch {
+      // the saved readings (or none) are shown
+    }
+  }
+  const [raw, aliases, overrides, settings, targets, placement, planWeek, routine, goals, body, homeReadings] = await Promise.all([
     loadWorkouts(kv, shiftDate(today, -190)),
     loadAliases(kv),
     loadGroupOverrides(kv),
@@ -121,6 +136,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     loadRoutine(kv),
     loadGoals(kv),
     loadBodyComps(kv),
+    loadHomeReadings(kv),
   ]);
   const named = applyAliases(raw, aliases);
   const split = splitMixedWorkouts(named, overrides);
@@ -141,6 +157,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     body: body.slice(-12),
     goals,
     questions: await pendingQuestions(kv, today),
+    homeReadings: homeReadings.slice(-60),
+    baseline: bodyBaseline(body, homeReadings, today),
     gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
@@ -482,6 +500,15 @@ function tabPlan(d: Data): string {
 <div class="links" style="margin-top:12px"><a href="/report/targets">部位の目標</a><a href="/report/exercises">種目の設定</a><a href="/report/plan">いつもの予定</a><a href="/report/suggest">提案を見る</a></div>`;
 }
 
+function nowCard(d: Data): string {
+  const b = d.baseline;
+  if (!b) return `<div class="card sub">体重の記録がまだありません。</div>`;
+  const weights = d.homeReadings.map((r) => ({ label: shortDate(r.date), value: r.weightKg }));
+  const fats = d.homeReadings.filter((r) => r.bodyFatPercent !== null).map((r) => ({ label: shortDate(r.date), value: Math.round(((r.bodyFatPercent as number) + (b.source === "adjusted" ? b.offsetPoints ?? 0 : 0)) * 10) / 10 }));
+  return `<h2>いまの体（${shortDate(b.date)}）</h2><div class="big"><div><span class="sub">体重</span><b>${b.weightKg}<small>kg</small></b></div><div><span class="sub">体脂肪率${b.source === "adjusted" ? "（補正）" : ""}</span><b>${b.bodyFatPercent ?? "－"}<small>%</small></b></div><div><span class="sub">筋肉量${b.hqDate ? `（${shortDate(b.hqDate)}）` : ""}</span><b>${b.muscleMassKg ?? "－"}<small>kg</small></b></div></div>
+<div class="sub" style="margin:6px 0">${escapeHtml(describeBaseline(b))}</div>${weights.length > 1 ? `<h2>体重（家庭用・日々）</h2><div class="card">${lineChart(weights, "kg")}</div>` : ""}${fats.length > 1 ? `<h2>体脂肪率（補正後）</h2><div class="card">${lineChart(fats, "%")}</div>` : ""}`;
+}
+
 function tabBody(d: Data): string {
   const latest = d.body[d.body.length - 1];
   const prev = d.body.length > 1 ? d.body[d.body.length - 2] : undefined;
@@ -499,7 +526,7 @@ function tabBody(d: Data): string {
       return `<div class="card"><span class="chip gray">${k === "short" ? "短期" : k === "mid" ? "中期" : "長期"}</span> <b>${escapeHtml(g.title)}</b><div class="sub">${shortDate(g.startDate)}〜${shortDate(g.endDate)}${g.targetWeightKg ? `・目標体重 ${g.targetWeightKg}kg` : ""}</div></div>`;
     })
     .join("");
-  return `${big}${charts}${evaluation}<h2>目標</h2>${goals || `<div class="card sub">目標が未設定です。</div>`}<div class="links" style="margin-top:8px"><a href="/report/goals">目標を変える</a><a href="/report/suggest">提案を見る</a></div><div class="card sub" style="margin-top:12px">体組成計の用紙は、写真を撮って、Telegramのボットに送ってください（ファイルとして送ると、読み取りが正確です）。</div>`;
+  return `${nowCard(d)}<h2>高精度の測定${latest ? `（${shortDate(latest.date)}）` : ""}</h2>${big}${charts}${evaluation}<h2>目標</h2>${goals || `<div class="card sub">目標が未設定です。</div>`}<div class="links" style="margin-top:8px"><a href="/report/goals">目標を変える</a><a href="/report/suggest">提案を見る</a></div><div class="card sub" style="margin-top:12px">体組成計の用紙は、写真を撮って、Telegramのボットに送ってください（ファイルとして送ると、読み取りが正確です）。</div>`;
 }
 
 function tabSettings(): string {
