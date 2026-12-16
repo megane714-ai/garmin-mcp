@@ -55,6 +55,10 @@ export interface ExerciseSetting {
   maxCheckedKg?: number;
   /** Straight sets, but the weight stays until this date (the person is still learning the movement). "YYYY-MM-DD". */
   holdUntil?: string;
+  /** The person confirmed that the rising light sets at the start are warm-ups (they are found by the rule in detectWarmups, per session). */
+  wuAsked?: boolean;
+  /** 0 = no warm-up sets for this exercise (nothing is skipped). Not set = found automatically. */
+  warmupSets?: number;
 }
 export type ExerciseSettings = Record<string, ExerciseSetting>;
 
@@ -189,6 +193,56 @@ export async function loadExerciseSettings(kv: KvLike): Promise<ExerciseSettings
 
 export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSettings): Promise<void> {
   await kv.put(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+// ---------------------------------------------------------------- Warm-up sets
+
+/**
+ * How many sets at the start of an exercise look like warm-ups: lighter sets in rising order (each at most 88% of the heaviest weight of the
+ * session), followed by at least two sets at about the heaviest weight. At most 3. Weights that are close together (11 kg, 11 kg, 12 kg) are
+ * working sets, not warm-ups. Returns the number of leading entries (in the order of `sets`) to skip.
+ */
+export function detectWarmups(sets: SetEntry[]): number {
+  const valid = sets.map((s, i) => ({ i, kg: s.weightKg, ok: typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0 })).filter((s) => s.ok);
+  if (valid.length < 3) return 0;
+  const top = Math.max(...valid.map((s) => s.kg as number));
+  let n = 0;
+  let last = 0;
+  for (const s of valid) {
+    const kg = s.kg as number;
+    if (kg > top * 0.88 || kg < last || n >= 3) break;
+    n++;
+    last = kg;
+  }
+  if (n === 0) return 0;
+  const rest = valid.slice(n).filter((s) => (s.kg as number) >= top * 0.9);
+  return rest.length >= 2 ? n : 0;
+}
+
+/** The number of warm-up entries to skip for one exercise: the person's setting (0 = none), else the automatic finding. */
+export function warmupCount(sets: SetEntry[], setting: ExerciseSetting | undefined): number {
+  if (setting?.warmupSets !== undefined) return setting.warmupSets <= 0 ? 0 : Math.min(setting.warmupSets, 3);
+  return detectWarmups(sets);
+}
+
+/** A copy of the workouts without the warm-up sets (and without exercises that had nothing else). */
+export function stripWarmups(workouts: StoredWorkout[], settings: ExerciseSettings): StoredWorkout[] {
+  return workouts.map((w) => ({
+    ...w,
+    exercises: w.exercises.map((e) => {
+      const n = warmupCount(e.sets, settings[e.exercise]);
+      if (!n) return e;
+      let skipped = 0;
+      const sets = e.sets.filter((s) => {
+        if (skipped < n && typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0) {
+          skipped++;
+          return false;
+        }
+        return true;
+      });
+      return { ...e, sets };
+    }),
+  }));
 }
 
 // ---------------------------------------------------------------- Exercise names: one exercise under two names
@@ -352,8 +406,14 @@ export function parseGroupLines(text: string): { overrides: GroupOverrides; erro
 }
 
 /** The stored workouts since a date, with exercise names unified by the aliases. */
-export async function loadWorkoutsNamed(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
+/** Named and split by muscle group, warm-up sets still in (used to find the warm-ups and to ask about them). */
+export async function loadWorkoutsNamedAll(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
   return splitMixedWorkouts(applyAliases(await loadWorkouts(kv, sinceDate), await loadAliases(kv)), await loadGroupOverrides(kv));
+}
+
+/** The same without warm-up sets: every analysis, plan weight and weight-up advice works on working sets only. */
+export async function loadWorkoutsNamed(kv: KvLike, sinceDate: string): Promise<StoredWorkout[]> {
+  return stripWarmups(await loadWorkoutsNamedAll(kv, sinceDate), await loadExerciseSettings(kv));
 }
 
 /** Every exercise name seen in the stored workouts (for the settings page). */
