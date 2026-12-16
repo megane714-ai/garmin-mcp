@@ -508,7 +508,11 @@ details[open] summary{border-bottom-left-radius:0;border-bottom-right-radius:0}
 table.cmp{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;font-size:13px}table.cmp th,table.cmp td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left}table.cmp th{color:var(--sub);font-weight:600}
 nav.tabs{position:fixed;left:0;right:0;bottom:0;background:rgba(14,19,30,.94);backdrop-filter:blur(12px);border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
 nav.tabs a{flex:1;display:flex;flex-direction:column;align-items:center;gap:1px;color:var(--sub);text-decoration:none;font-size:11px;padding:4px 0;border-radius:12px}nav.tabs a svg{width:24px;height:24px}nav.tabs a.on{color:var(--accent)}
-input,button{font-size:16px;padding:.7rem;width:100%;margin:.3rem 0;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink)}button{background:var(--accent);color:#fff;border:none;font-weight:600}
+input,button,select,textarea{font-size:16px;padding:.7rem;width:100%;margin:.3rem 0;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-family:inherit}button{background:var(--accent);color:#fff;border:none;font-weight:600}
+pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);padding:.8rem;border-radius:12px;font-size:13px;overflow-x:auto}
+td,th{padding:.4rem .3rem;border-bottom:1px solid var(--line);text-align:left;font-size:14px}table{border-collapse:collapse;width:100%}
+input.n{width:4.2rem;padding:.4rem}input.k{width:1.4rem;height:1.4rem;margin:0}fieldset{margin:1rem 0;border:1px solid var(--line);border-radius:12px}legend{font-weight:700;padding:0 .4rem}
+label{display:block;font-size:14px;color:var(--sub);margin-top:.5rem}a{color:var(--accent)}
 `;
 
 const ICONS: Record<string, string> = {
@@ -567,6 +571,16 @@ function shell(title: string, active: string, body: string, status = 200, cookie
 const loginForm = (message = ""): string =>
   `<h1>健康管理</h1><div class="sub">管理パスワードを、一度だけ入力してください（30日間、この端末で開けます）。</div>${message ? `<p><b>${escapeHtml(message)}</b></p>` : ""}<form method="post" action="/report/home"><input type="password" name="password" autocomplete="current-password" placeholder="管理パスワード" required><button>開く</button></form>`;
 
+/** The same app frame for the older pages (settings, goals, ...): dark theme, header and bottom tabs. */
+export function appPage(title: string, body: string, status = 200, cookie?: string): Response {
+  return shell(title, "settings", `<a class="back" href="/report/home?tab=settings">‹ 設定</a>${body}`, status, cookie);
+}
+
+/** Cookie value that keeps the person signed in for 30 days (shared by the app screen and the settings pages). */
+export async function sessionCookie(password: string, now: Date): Promise<string> {
+  return `${COOKIE}=${await makeSession(password, now)}; Max-Age=${MAX_AGE}; Path=/report; HttpOnly; Secure; SameSite=Strict`;
+}
+
 export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png"];
 
 /** The plans whose weight probably needs updating (for the Telegram notice). */
@@ -610,7 +624,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       return shell("健康管理", "home", loginForm("パスワードが違います。"), 401, undefined, false);
     }
     await kv.put(FAIL_KEY, "0", { expirationTtl: 60 });
-    return render(`${COOKIE}=${await makeSession(password, now)}; Max-Age=${MAX_AGE}; Path=/report; HttpOnly; Secure; SameSite=Strict`);
+    return render(await sessionCookie(password, now));
   }
   if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
   if (!(await sessionValid(request.headers.get("Cookie"), password, now))) return shell("健康管理", "home", loginForm(), 200, undefined, false);
