@@ -103,13 +103,17 @@ export function assessBodyGoal(body: Baseline | null, goal: Goal | null | undefi
   return { verdict, weeks: round1(weeks), now: { weightKg: W, bodyFatPercent: f, leanKg: round1(lean), fatKg: round1(fat) }, goal: { weightKg: gW, bodyFatPercent: gF, leanKg: round1(gLean), fatKg: round1(gFat) }, fatChangeKg: round1(fatChange), leanChangeKg: round1(leanChange), fatLossPerWeekKg: round2(lossPerWeek), fatLossPercentOfBodyPerWeek: round2(lossPct * 100), leanGainPerMonthKg: round1(gainPerWeek * 4.345), endDateForSameTargets: endForSame, alternative, leanKeeping, lines };
 }
 
-/** The phase that fits the body now, by body fat (the coach may choose another and say why). */
-export function suggestPhase(body: Baseline | null): { phase: Phase; reason: string } | null {
+/**
+ * The phase that fits the body now. The person wants to lose fat without strict dieting and gain muscle at the same time, so "recomp"
+ * is the normal phase; a cut is suggested only when body fat is high (over 25%), a build when it is already low (under 10%).
+ */
+export function suggestPhase(body: Baseline | null, goalBodyFat?: number | null): { phase: Phase; reason: string } | null {
   if (!body || body.bodyFatPercent === null) return null;
   const f = body.bodyFatPercent;
-  if (f > 17) return { phase: "cut", reason: `体脂肪率が${f}%と、目標の15%より高いため、体脂肪を落とすことを優先します。` };
-  if (f >= 13) return { phase: "recomp", reason: `体脂肪率${f}%は、15%に近いため、体脂肪をゆるやかに下げながら、筋肉を増やします。` };
-  return { phase: "build", reason: `体脂肪率${f}%は、15%より低いため、筋肉を増やすことを優先できます。` };
+  const to = typeof goalBodyFat === "number" ? `（目標は${goalBodyFat}%）` : "";
+  if (f > 25) return { phase: "cut", reason: `体脂肪率が${f}%${to}と高いため、体脂肪を落とすことを優先します。` };
+  if (f < 10) return { phase: "build", reason: `体脂肪率が${f}%${to}と低いため、筋肉を増やすことを優先できます。` };
+  return { phase: "recomp", reason: `体脂肪率は${f}%${to}です。厳しい食事制限をせず、体脂肪をゆるやかに落としながら、筋肉も増やす進め方が合います。` };
 }
 
 // ---------------------------------------------------------------- Stored phase and review
@@ -145,6 +149,8 @@ export interface ReviewRecord {
   verdict: Verdict | null;
   /** The newest high-accuracy measurement this review took into account. */
   hqDate: string | null;
+  /** The long goal this review looked at ("kg|fat%|endDate"), so a changed goal is reviewed again. */
+  goalKey?: string;
 }
 export async function loadReview(kv: KvLike): Promise<ReviewRecord | null> {
   try {
