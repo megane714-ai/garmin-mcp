@@ -18,7 +18,8 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
-import { askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { addProposals, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
@@ -101,6 +102,9 @@ export interface Data {
   /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
   homeReadings: HomeReading[];
   baseline: Baseline | null;
+  /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
+  phase: PhaseState | null;
+  assessment: Assessment | null;
   coach: { brief: string | null; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
 }
 
@@ -148,6 +152,8 @@ export function coachContext(d: Data, weather: Weather | null): CoachContext {
     advice: d.advice.map((a) => ({ exercise: a.exercise, action: a.action, currentWeightKg: a.currentWeightKg, nextWeightKg: a.nextWeightKg, repRange: a.repRange, lastSets: a.lastSets })),
     planUpdates: d.updates.map((u) => describePlanUpdate(u)),
     body: d.baseline ? { weightKg: d.baseline.weightKg, bodyFatPercent: d.baseline.bodyFatPercent, muscleMassKg: d.baseline.muscleMassKg, note: describeBaseline(d.baseline) } : null,
+    phase: d.phase ? PHASE_LABEL[d.phase.phase] : null,
+    goalReview: d.assessment ? { verdict: d.assessment.verdict, lines: d.assessment.lines, alternative: d.assessment.alternative, endDateForSameTargets: d.assessment.endDateForSameTargets } : null,
     goals: (Object.values(d.goals ?? {}) as ({ title?: string } | null)[]).flatMap((g) => (g && g.title ? [g.title] : [])),
     weather,
   };
@@ -206,7 +212,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   const split = splitMixedWorkouts(named, overrides);
   const weekStart = mondayOf(today);
   const advice = adviseExercises(split.filter((w) => w.date >= shiftDate(today, -60)), settings, today);
-  return {
+  const result: Data = {
     today,
     hour: jst.hour,
     weekStart,
@@ -224,6 +230,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    phase: await loadPhase(kv),
+    assessment: assessBodyGoal(bodyBaseline(body, homeReadings, today), goals.long, today),
     coach: {
       brief: await loadBrief(kv, today),
       weather: await cachedWeather(kv, today),
@@ -234,6 +242,17 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
+  // a new high-accuracy measurement: look at the goals again, once
+  try {
+    const review = await loadReview(kv);
+    if (result.baseline?.hqDate && review?.hqDate !== result.baseline.hqDate) {
+      await reviewGoals(kv, result, now);
+      result.coach.pending = (await loadProposals(kv)).filter((p) => p.status === "pending");
+    }
+  } catch {
+    // the review is tried again on the next visit
+  }
+  return result;
 }
 
 const setsOf = (w: StoredWorkout): { reps: number; weightKg: number | null }[] =>
@@ -627,7 +646,43 @@ function nowCard(d: Data): string {
 <div class="sub" style="margin:6px 0">${escapeHtml(describeBaseline(b))}</div>${weights.length > 1 ? `<h2>体重（家庭用・日々）</h2><div class="card">${lineChart(weights, "kg")}</div>` : ""}${fats.length > 1 ? `<h2>体脂肪率（補正後）</h2><div class="card">${lineChart(fats, "%")}</div>` : ""}`;
 }
 
-function tabBody(d: Data): string {
+/** Checks the long goal against the body now (code, no AI) and puts what should change in front of the person as proposals. */
+export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<string> {
+  const proposals: Proposal[] = [];
+  const at = now.toISOString();
+  const id = (n: number): string => `${now.getTime().toString(36)}g${n}`;
+  const a = d.assessment;
+  if (a && a.verdict !== "realistic" && a.alternative && d.goals.long) {
+    proposals.push({ id: id(0), kind: "long_goal", kg: a.alternative.weightKg, bodyFat: a.alternative.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの体（体重${a.now.weightKg}kg・体脂肪率${a.now.bodyFatPercent}%）から、同じ日付で、無理なく届く目安です。`, status: "pending", createdAt: at });
+  }
+  const s = suggestPhase(d.baseline);
+  if (s && s.phase !== d.phase?.phase) proposals.push({ id: id(1), kind: "phase", phase: s.phase, reason: s.reason, status: "pending", createdAt: at });
+  if (proposals.length) await addProposals(kv, proposals);
+  await saveReview(kv, { date: d.today, lines: a?.lines ?? [], verdict: a?.verdict ?? null, hqDate: d.baseline?.hqDate ?? null });
+  if (!d.baseline) return "体の記録がまだ足りないため、見直せませんでした。";
+  if (!d.goals.long?.targetWeightKg || !d.goals.long?.targetBodyFatPercent) return proposals.length ? "見直しました。承認待ちの提案があります。" : "長期目標に、体重と体脂肪率が入っていないため、数値の判定はできませんでした。";
+  return proposals.length ? "見直しました。承認待ちの提案があります。" : "見直しました。いまの目標のままで問題ありません。";
+}
+
+const GOAL_KINDS = ["phase", "long_goal", "mid_goal"];
+
+function goalReviewCard(d: Data): string {
+  const pending = d.coach.pending.filter((p) => GOAL_KINDS.includes(p.kind));
+  const phase = d.phase ? `<div><span class="chip gray">時期</span> <b>${PHASE_LABEL[d.phase.phase]}</b><div class="sub">${escapeHtml(PHASE_HINT[d.phase.phase])}</div></div>` : `<div class="sub">時期は、まだ決まっていません（下の「いま見直す」で、コーチが提案します）。</div>`;
+  const verdict = d.assessment ? { realistic: "現実的", challenging: "挑戦的", unrealistic: "厳しい" }[d.assessment.verdict] : null;
+  const lines = d.assessment ? `<div style="margin-top:8px"><b>長期目標の判定：${verdict}</b>${d.assessment.lines.map((l) => `<div class="sub" style="margin-top:4px">${escapeHtml(l)}</div>`).join("")}</div>` : `<div class="sub" style="margin-top:8px">長期目標に体重と体脂肪率があり、体の記録があると、ここに数値の判定が出ます。</div>`;
+  const cards = pending.map((p) => `<div class="card warn"><b>${escapeHtml(describeProposal(p))}</b><div class="sub">${escapeHtml(p.reason)}</div><div style="display:flex;gap:8px">${postForm({ action: "coach-decide", id: p.id, decision: "yes", from: "body" }, "承認して反映")}${postForm({ action: "coach-decide", id: p.id, decision: "no", from: "body" }, "見送る", "ghost")}</div></div>`).join("");
+  const form = `<details class="card" style="margin-top:8px"><summary><b>中期目標をコーチに相談する</b></summary><form method="post" action="/report/home" style="margin-top:8px"><input type="hidden" name="action" value="goal-consult">
+<div class="sub">強化したい部位（複数選べます）</div><div style="display:flex;flex-wrap:wrap;gap:10px;margin:6px 0">${EXPECTED_GROUPS.map((g) => `<label class="c"><input type="checkbox" name="focus" value="${escapeHtml(g)}"> ${escapeHtml(g)}</label>`).join("")}</div>
+<div class="sub">期間</div><select name="weeks"><option value="8">8週間</option><option value="10">10週間</option><option value="12" selected>12週間</option></select>
+<div class="sub" style="margin-top:6px">週のトレーニング回数</div><select name="sessions">${[3, 4, 5, 6].map((n) => `<option value="${n}"${n === 4 ? " selected" : ""}>週${n}回</option>`).join("")}</select>
+<div class="sub" style="margin-top:6px">ほかの要望（なくても構いません）</div><input name="note" maxlength="150" placeholder="例：肩の丸みを出したい">
+<button style="margin-top:8px">相談する</button></form></details>`;
+  return `<h2>目標の見直し</h2><div class="card">${phase}${lines}<div style="margin-top:8px">${postForm({ action: "goal-review" }, "いま見直す")}</div></div>${cards}${form}`;
+}
+
+function tabBody(d: Data, query?: URLSearchParams): string {
+  const msg = query?.get("msg");
   const latest = d.body[d.body.length - 1];
   const prev = d.body.length > 1 ? d.body[d.body.length - 2] : undefined;
   const delta = (a: number | null | undefined, b: number | null | undefined): string => (typeof a === "number" && typeof b === "number" && a !== b ? `<span class="${a > b ? "up-t" : "dn-t"}" style="font-size:12px">${a > b ? "▲" : "▼"}${Math.round(Math.abs(a - b) * 10) / 10}</span>` : "");
@@ -644,7 +699,7 @@ function tabBody(d: Data): string {
       return `<div class="card"><span class="chip gray">${k === "short" ? "短期" : k === "mid" ? "中期" : "長期"}</span> <b>${escapeHtml(g.title)}</b><div class="sub">${shortDate(g.startDate)}〜${shortDate(g.endDate)}${g.targetWeightKg ? `・目標体重 ${g.targetWeightKg}kg` : ""}</div></div>`;
     })
     .join("");
-  return `${nowCard(d)}<h2>高精度の測定${latest ? `（${shortDate(latest.date)}）` : ""}</h2>${big}${charts}${evaluation}<h2>目標</h2>${goals || `<div class="card sub">目標が未設定です。</div>`}<div class="links" style="margin-top:8px"><a href="/report/goals">目標を変える</a><a href="/report/suggest">提案を見る</a></div><div class="card sub" style="margin-top:12px">体組成計の用紙は、写真を撮って、Telegramのボットに送ってください（ファイルとして送ると、読み取りが正確です）。</div>`;
+  return `${msg ? `<div class="card"><b>${escapeHtml(msg.slice(0, 300))}</b></div>` : ""}${nowCard(d)}${goalReviewCard(d)}<h2>高精度の測定${latest ? `（${shortDate(latest.date)}）` : ""}</h2>${big}${charts}${evaluation}<h2>目標</h2>${goals || `<div class="card sub">目標が未設定です。</div>`}<div class="links" style="margin-top:8px"><a href="/report/goals">目標を変える</a><a href="/report/suggest">提案を見る</a></div><div class="card sub" style="margin-top:12px">体組成計の用紙は、写真を撮って、Telegramのボットに送ってください（ファイルとして送ると、読み取りが正確です）。</div>`;
 }
 
 function tabSettings(): string {
@@ -679,7 +734,7 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
     case "plan":
       return { title: "プラン", body: tabPlan(d), tab };
     case "body":
-      return { title: "ボディ", body: tabBody(d), tab };
+      return { title: "ボディ", body: tabBody(d, query), tab };
     case "coach":
       return { title: "コーチ", body: tabCoach(d, query), tab };
     case "settings":
@@ -748,7 +803,25 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     }
     if (action === "coach-decide") {
       const done = await decideProposal(kv, String(form.get("id") ?? ""), String(form.get("decision") ?? "") === "yes", jstDate(now));
+      if (String(form.get("from") ?? "") === "body") return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(done ?? "この提案は、すでに処理されています。")}`, "Cache-Control": "no-store" } });
       return back(done ?? "この提案は、すでに処理されています。");
+    }
+    if (action === "goal-review") {
+      const data = await gather(kv, now, hooks);
+      const text = await reviewGoals(kv, data, now);
+      return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(text)}`, "Cache-Control": "no-store" } });
+    }
+    if (action === "goal-consult") {
+      const focus = form.getAll("focus").map(String).filter((g) => (EXPECTED_GROUPS as readonly string[]).includes(g));
+      const weeks = [8, 10, 12].includes(Number(form.get("weeks"))) ? Number(form.get("weeks")) : 12;
+      const sessions = Math.min(6, Math.max(3, Math.round(Number(form.get("sessions")) || 4)));
+      const note = String(form.get("note") ?? "").slice(0, 150);
+      const question = `中期目標（${weeks}週間）の相談です。強化したい部位：${focus.length ? focus.join("・") : "特になし"}。週のトレーニング回数：${sessions}回。要望：${note || "なし"}。いまの体と時期を踏まえて、mid_goalの提案を1件（endDateは今日から${weeks}週間後、sessionsは${sessions}）と、時期を切り替えたほうがよければphaseの提案を1件出してください。detailsには、測れる指標を2〜3個入れてください（例：胸のセット数を週12→15、ベンチ系の重量を2.5kg更新）。`;
+      const data = await gather(kv, now, hooks);
+      const weather = await ensureWeather(kv, data.today);
+      const result = await askCoach(env, kv, now, coachContext(data, weather), question, hooks.ai);
+      const text = result.ok ? (result.proposals.length ? "コーチが案を作りました。下の承認待ちを確認してください。" : result.reply) : `案を作れませんでした（${result.error}）。少し待って、もう一度試してください。`;
+      return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(text)}`, "Cache-Control": "no-store" } });
     }
     if (action === "coach-place") {
       const place = await setPlaceByName(kv, String(form.get("place") ?? ""));
