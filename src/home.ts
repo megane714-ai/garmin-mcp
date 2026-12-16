@@ -688,7 +688,9 @@ export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<strin
   const at = now.toISOString();
   const id = (n: number): string => `${now.getTime().toString(36)}g${n}`;
   const a = d.assessment;
-  if (a && a.verdict !== "realistic" && a.alternative && d.goals.long) {
+  if (a && a.leanKeeping && d.goals.long) {
+    proposals.push({ id: id(0), kind: "long_goal", kg: a.leanKeeping.weightKg, bodyFat: a.leanKeeping.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの除脂肪量（${a.now.leanKg}kg）を減らさずに、体脂肪率${a.leanKeeping.bodyFatPercent}%にする目標です。`, status: "pending", createdAt: at });
+  } else if (a && a.verdict !== "realistic" && a.alternative && d.goals.long) {
     proposals.push({ id: id(0), kind: "long_goal", kg: a.alternative.weightKg, bodyFat: a.alternative.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの体（体重${a.now.weightKg}kg・体脂肪率${a.now.bodyFatPercent}%）から、同じ日付で、無理なく届く目安です。`, status: "pending", createdAt: at });
   }
   const s = suggestPhase(d.baseline);
