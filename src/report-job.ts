@@ -16,7 +16,8 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { askExerciseQuestions, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
+import { handleHome } from "./home";
+import { askExerciseQuestions, notifyPlanUpdates, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { recentBodyComposition, type TanitaEnv } from "./tanita";
@@ -537,7 +538,10 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
     const origin = await siteOrigin(kv);
     const sent = await sendTelegram(env, linkify(text, origin), reportButtons(text, origin) ?? undefined);
     if (sent.ok) await markReportSent(kv, now, kind);
-    if (sent.ok) await askExerciseQuestions(env, kv, now);
+    if (sent.ok) {
+      await notifyPlanUpdates(env, kv, now);
+      await askExerciseQuestions(env, kv, now);
+    }
     return { kind, outcome: sent.ok ? "sent" : "send_failed", provider, source, telegramStatus: sent.status || undefined };
   } catch {
     return { kind, outcome: "error" };
@@ -626,7 +630,7 @@ async function sameText(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
-const NAV = `<p style="font-size:14px"><a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/suggest">提案</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/plan">来週の予定</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
+const NAV = `<p style="font-size:14px"><a href="/report/home">ホーム</a> ・ <a href="/report/settings">送信の設定</a> ・ <a href="/report/run">実行</a> ・ <a href="/report/suggest">提案</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/plan">来週の予定</a> ・ <a href="/report/targets">部位の目標</a> ・ <a href="/report/exercises">種目の設定</a></p>`;
 
 function page(title: string, body: string, status = 200): Response {
   const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
@@ -923,12 +927,53 @@ function readGoals(form: FormData): { goals: Goals; error?: string } {
   return { goals };
 }
 
+/** Which Garmin endpoints for workout plans does this account's Personal API answer? (read-only; asks a few addresses and shows what came back) */
+const PLAN_PROBES: { label: string; path: string; params?: Record<string, string | number> }[] = [
+  { label: "ワークアウト一覧", path: "/workout-service/workouts", params: { start: 0, limit: 5 } },
+  { label: "ワークアウト一覧（別の形）", path: "/workout-service/workouts" },
+  { label: "予定されたワークアウト", path: "/workout-service/schedule/2026/12" },
+  { label: "カレンダー（12月）", path: "/calendar-service/year/2026/month/11" },
+  { label: "トレーニングプラン", path: "/trainingplan-service/trainingplan/list" },
+];
+
+async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike): Promise<Response> {
+  const form = (text = "", out = ""): Response =>
+    page("Garminのプランの診断", `${note(text)}<p>時計のプラン（ワークアウト）の中身が、読めるかを調べます。読み取りだけで、何も変更しません。</p>${out}<form method="post" action="/report/diag">${PASSWORD_FIELD}<button>診断する</button></form>`);
+  if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
+  if (request.method === "GET") return form();
+  if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+  const fails = Number((await kv.get(RUN_FAIL_KEY)) ?? "0");
+  if (fails >= 5) return page("しばらくお待ちください", "<p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
+  const data = await request.formData();
+  if (!(await sameText(String(data.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
+    await kv.put(RUN_FAIL_KEY, String(fails + 1), { expirationTtl: 900 });
+    return form("パスワードが違います。");
+  }
+  await kv.put(RUN_FAIL_KEY, "0", { expirationTtl: 60 });
+  const garmin = garminFor(env);
+  const rows: string[] = [];
+  for (const probe of PLAN_PROBES) {
+    try {
+      const body = await garmin.get(probe.path, probe.params);
+      const text = JSON.stringify(body) ?? "";
+      rows.push(`<tr><td>${escapeHtml(probe.label)}<br><small>${escapeHtml(probe.path)}</small></td><td><b>読めた</b><br><small>${escapeHtml(text.slice(0, 600))}${text.length > 600 ? "…" : ""}</small></td></tr>`);
+    } catch (error) {
+      const status = typeof (error as { status?: unknown }).status === "number" ? ` (${(error as { status: number }).status})` : "";
+      rows.push(`<tr><td>${escapeHtml(probe.label)}<br><small>${escapeHtml(probe.path)}</small></td><td>読めません${status}<br><small>${escapeHtml(message(error).slice(0, 120))}</small></td></tr>`);
+    }
+  }
+  return form("診断が終わりました。", `<table>${rows.join("")}</table>`);
+}
+
 /**
  * Handles /report/run, /report/log, /report/exercises and /report/goals. Returns null for other paths.
  * Anything that changes or runs something needs the admin password (locked for 15 minutes after 5 wrong ones).
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
+  const home = await handleHome(request, env, kvBinding);
+  if (home) return home;
+  if (path === "/report/diag") return diagnose(request, env, kvBinding);
   if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding, undefined, new Date(), { refreshSuggestions: async () => void (await gatherFacts(env, new Date())) });
   if (!["/report/run", "/report/log", "/report/exercises", "/report/goals", "/report/targets", "/report/plan", "/report/suggest", "/telegram/setup"].includes(path)) return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
@@ -1131,7 +1176,10 @@ export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvB
       if (match[2] === "send") {
         const sent = await sendTelegram(env, linkify(text, await siteOrigin(kv)), reportButtons(text, await siteOrigin(kv)) ?? undefined);
         status += sent.ok ? " / Telegramに送りました" : ` / 送信失敗：${sent.detail}`;
-        if (sent.ok) await askExerciseQuestions(env, kv, now);
+        if (sent.ok) {
+      await notifyPlanUpdates(env, kv, now);
+      await askExerciseQuestions(env, kv, now);
+    }
       }
       return runPage(`<pre>${escapeHtml(text)}</pre>`, status);
     }
