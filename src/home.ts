@@ -51,6 +51,8 @@ import {
   type ExerciseAdvice,
   type KvLike,
   type StoredWorkout,
+  stripWarmups,
+  warmupCount,
 } from "./weekly-report";
 
 export interface HomeEnv extends LlmEnv {
@@ -87,6 +89,8 @@ export interface Data {
   named: StoredWorkout[];
   advice: ExerciseAdvice[];
   updates: PlanUpdate[];
+  /** Warm-up sets found at the start of each exercise in its latest session (they are left out of every figure). */
+  warmupCounts: Record<string, number>;
   /** Notices the person dismissed (done on the watch) or switched off. */
   acks: PlanAcks;
   condition: Condition | null;
@@ -212,7 +216,10 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     loadBodyComps(kv),
     loadHomeReadings(kv),
   ]);
-  const named = applyAliases(raw, aliases);
+  const withWarmups = applyAliases(raw, aliases);
+  const named = stripWarmups(withWarmups, settings);
+  const warmupCounts: Record<string, number> = {};
+  for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
   const split = splitMixedWorkouts(named, overrides);
   const weekStart = mondayOf(today);
   const advice = adviseExercises(split.filter((w) => w.date >= shiftDate(today, -60)), settings, today);
@@ -222,6 +229,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     weekStart,
     split,
     named,
+    warmupCounts,
     advice,
     updates: visibleUpdates(withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60))), advice), acks),
     acks,
@@ -439,17 +447,15 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、プランに入れる重量です。</div>`;
 }
 
+function questionBlock(q: Question): string {
+  return `<div class="card warn"><div style="white-space:pre-wrap">${escapeHtml(q.text)}</div>${q.options
+    .map((o) => `<form method="post" action="/report/home" style="margin:0"><input type="hidden" name="action" value="answer"><input type="hidden" name="ex" value="${escapeHtml(q.exercise)}"><input type="hidden" name="kind" value="${q.kind}"><input type="hidden" name="value" value="${escapeHtml(o.value)}"><input type="hidden" name="back" value="plan"><button>${escapeHtml(o.label)}</button></form>`)
+    .join("")}</div>`;
+}
+
 function questionCards(d: Data): string {
   if (!d.questions.length) return "";
-  const cards = d.questions
-    .slice(0, 6)
-    .map(
-      (q) =>
-        `<div class="card warn"><div style="white-space:pre-wrap">${escapeHtml(q.text)}</div>${q.options
-          .map((o) => `<form method="post" action="/report/home" style="margin:0"><input type="hidden" name="action" value="answer"><input type="hidden" name="ex" value="${escapeHtml(q.exercise)}"><input type="hidden" name="kind" value="${q.kind}"><input type="hidden" name="value" value="${escapeHtml(o.value)}"><button>${escapeHtml(o.label)}</button></form>`)
-          .join("")}</div>`,
-    )
-    .join("");
+  const cards = d.questions.slice(0, 6).map(questionBlock).join("");
   return `<h2>確認（${d.questions.length}件）</h2>${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
 }
 
@@ -639,7 +645,7 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map(questionBlock).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
@@ -792,7 +798,7 @@ export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/
 export async function currentInsights(kv: KvLike, now: Date): Promise<{ records: PersonalRecord[]; deload: DeloadCheck }> {
   const today = japanTime(now).date;
   const [raw, aliases, overrides] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv)]);
-  const split = splitMixedWorkouts(applyAliases(raw, aliases), overrides);
+  const split = splitMixedWorkouts(stripWarmups(applyAliases(raw, aliases), await loadExerciseSettings(kv)), overrides);
   const conditions = (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null);
   return { records: detectRecords(split, today, 3), deload: deloadCheck(split, conditions, today) };
 }
@@ -800,7 +806,7 @@ export async function currentInsights(kv: KvLike, now: Date): Promise<{ records:
 export async function currentPlanUpdates(kv: KvLike, now: Date): Promise<PlanUpdate[]> {
   const today = japanTime(now).date;
   const [raw, aliases, overrides, settings] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv), loadExerciseSettings(kv)]);
-  const named = applyAliases(raw, aliases);
+  const named = stripWarmups(applyAliases(raw, aliases), settings);
   return visibleUpdates(withAdvice(planUpdates(named), adviseExercises(splitMixedWorkouts(named, overrides), settings, today)), await loadPlanAcks(kv));
 }
 
@@ -832,7 +838,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     const form = await request.formData();
     if (String(form.get("action") ?? "") === "answer") {
       await applyAnswer(kv, jstDate(now), String(form.get("ex") ?? ""), String(form.get("kind") ?? ""), String(form.get("value") ?? ""));
-      return new Response(null, { status: 303, headers: { Location: "/report/home", "Cache-Control": "no-store" } });
+      return new Response(null, { status: 303, headers: { Location: String(form.get("back") ?? "") === "plan" ? "/report/home?tab=plan" : "/report/home", "Cache-Control": "no-store" } });
     }
     const action = String(form.get("action") ?? "");
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
