@@ -1437,7 +1437,7 @@ export const SYSTEM_PROMPT = [
   "・trainingEvaluation は、部位ごとの週のセット数と頻度についての、根拠つきの評価。事実としてそのまま短くまとめ、書かれていない研究や数字は、足さない。効果の大きさを断言しない。",
   "・weekGroups の targetSets が、その人の週間目標セット数。目標に届いた部位、届かなかった部位を、事実に基づいて述べる。",
   "・種目の提案は、不足している部位に絞って、最大3つ。",
-  "・来週の予定（日ごとの部位・セット数・時間帯）は、コードが、あなたの文章の後ろに「■来週の予定」として追記する。同じ日程や数字は、書かない。nextWeek.notes に注意があれば、「■来週に向けて」で、一言だけ触れる。",
+  "・日ごとの来週の予定は、書かない（予定は、アプリのホームで、その日の状態に合わせて出る）。nextWeek.notes に注意があれば、「■来週に向けて」で、一言だけ触れる。",
   "・重量・回数の調整は、1種目につき最大2行。部位別のセット数は、1部位1行にする。",
   "・recordsがあれば、自己ベスト更新として最初に褒める。なければ、無理に褒めず、前進している点を事実で述べる。",
   "・goals（長期・中期・短期）の扱い：",
@@ -1546,7 +1546,7 @@ export function renderPlainReport(facts: ReportFacts): string {
   for (const g of facts.groups) lines.push(`・${g.group}：${g.sets}セット（${g.sessions}回）`);
   if (facts.missingGroups.length) lines.push(`・記録なし：${facts.missingGroups.join("、")}`);
   lines.push("");
-  lines.push(renderNextWeekPlan(facts));
+  lines.push("来週の予定は、ホームの「今日のおすすめ」で、その日の時間と回復に合わせて確認できます。");
   if (facts.suggestionsText) lines.push("", facts.suggestionsText);
   if (facts.goals.length) {
     lines.push("");
@@ -1673,7 +1673,7 @@ export async function composeReport(env: LlmEnv, facts: ReportFacts | DailyFacts
   try {
     const written = await writeWithAi(env, facts);
     // the weekly report's plan for next week is added by code, not written by the AI
-    return facts.kind === "weekly" ? { ...written, text: `${written.text}\n\n${renderNextWeekPlan(facts)}${facts.suggestionsText ? `\n\n${facts.suggestionsText}` : ""}` } : written;
+    return facts.kind === "weekly" ? { ...written, text: `${written.text}${facts.suggestionsText ? `\n\n${facts.suggestionsText}` : ""}` } : written;
   } catch (error) {
     const reason = error instanceof Error ? error.message : "error";
     const plain = facts.kind === "daily" ? renderPlainDaily(facts) : renderPlainReport(facts);
