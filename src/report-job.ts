@@ -725,7 +725,23 @@ ${detected.length ? `<details><summary>いまの判定（${detected.length}種�
 ${PASSWORD_FIELD}
 <button type="submit">部位を保存する</button>
 </form>`;
-  const aliasForm = `<h2>名前の対応</h2>
+  const rawNames = [...new Set((await loadWorkouts(kv, addDays(today, -HISTORY_DAYS))).flatMap((w) => (w.source === "manual" ? [] : w.exercises.map((e) => e.exercise))))].sort((a, b) => a.localeCompare(b, "ja"));
+  const subRows = rawNames
+    .map((name, i) => `<tr><td>${escapeHtml(name)}<input type="hidden" name="so_${i}" value="${escapeHtml(name)}"></td><td><input name="sn_${i}" list="known-names" value="${escapeHtml(aliases[aliasKey(name)] ?? "")}" placeholder="そのまま" style="font-size:16px"></td></tr>`)
+    .join("");
+  const subForm = rawNames.length
+    ? `<h2>似た種目で登録している場合</h2>
+<p style="font-size:14px">時計に同じ種目がなく、似た種目で登録しているときは、実際にやった種目名を入れます（例：リーニング・ダンベル・サイドレイズ → インクライン・ダンベル・サイドレイズ）。過去の記録も、まとめて同じ種目として数えます。空にすると、元に戻ります。</p>
+<datalist id="known-names">${names.map((n) => `<option value="${escapeHtml(n)}">`).join("")}</datalist>
+<form method="post" action="/report/exercises">
+<input type="hidden" name="mode" value="subs">
+<input type="hidden" name="subcount" value="${rawNames.length}">
+<div style="overflow-x:auto"><table><tr><th>時計の種目名</th><th>実際にやった種目</th></tr>${subRows}</table></div>
+${PASSWORD_FIELD}
+<button type="submit">保存する</button>
+</form>`
+    : "";
+  const aliasForm = `${subForm}<h2>名前の対応</h2>
 <p style="font-size:14px">時計が種目名を記録できず、「lateral raise」のような英語名になるセットを、本来の種目にまとめます。1行に1つ、「英語名 = 日本語名」の形で入力します。</p>
 <form method="post" action="/report/exercises">
 <input type="hidden" name="mode" value="aliases">
@@ -1133,6 +1149,21 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
     if (errors.length) return exercisesPage(kv, today, `読み取れない行があります（何も保存していません）：${errors.join(" / ")}`);
     await saveGroupOverrides(kv, overrides);
     return exercisesPage(kv, today, "種目の部位を保存しました。次のレポートから反映されます。");
+  }
+
+  if (path === "/report/exercises" && String(form.get("mode") ?? "") === "subs") {
+    const count = Math.min(400, Number(form.get("subcount") ?? "0") || 0);
+    const next: Record<string, string> = { ...(await loadAliases(kv)) };
+    for (let i = 0; i < count; i++) {
+      const original = String(form.get(`so_${i}`) ?? "").trim();
+      if (!original) continue;
+      const key = aliasKey(original);
+      const target = String(form.get(`sn_${i}`) ?? "").trim().slice(0, 60);
+      if (!target || aliasKey(target) === key) delete next[key];
+      else next[key] = target;
+    }
+    await saveAliases(kv, next);
+    return exercisesPage(kv, today, "種目の対応を保存しました。過去の記録も、まとめて数え直します。");
   }
 
   if (path === "/report/exercises" && String(form.get("mode") ?? "") === "aliases") {
