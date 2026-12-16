@@ -70,7 +70,6 @@ export const MACHINE_MAX_REP_TOP = 20;
  */
 export function defaultRepRange(name: string): [number, number] {
   if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return [15, 25];
-  if (/サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト/.test(name)) return [12, 20];
   if (/エクステンション|カール|レイズ|フライ|ペック|アダクション|アブダクション|プッシュダウン|キックバック|フェイスプル/.test(name)) return [10, 15];
   if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return [6, 10];
   return [DEFAULT_REP_MIN, DEFAULT_REP_MAX];
@@ -86,7 +85,7 @@ export interface ExerciseProfile {
 /** What kind of exercise this is: it decides the rep range and how the sets are judged. */
 export function exerciseProfile(name: string): ExerciseProfile {
   if (/サイドレイズ|ラテラル|フロントレイズ|リアレイズ|リアデルト/.test(name)) {
-    return { kind: "raise", label: "レイズ（三角筋の単関節）", note: "軽い重量でも効く種目です。反動を使わず、1kgずつ上げます。12〜20回の範囲で、最後の数回がきつくなる重量を選びます。" };
+    return { kind: "raise", label: "レイズ（三角筋の単関節）", note: "軽い重量でも効く種目です。反動を使わず、1kgずつ上げます。回数の範囲（重量アップの境目）は、種目の設定で、種目ごとに変えられます。" };
   }
   if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return { kind: "core", label: "腹・ふくらはぎなど（高回数向き）", note: "15〜25回の高回数が向く部位です。可動域とコントロールを優先します。" };
   if (/エクステンション|カール|フライ|ペック|プッシュダウン|キックバック|フェイスプル|アダクション|アブダクション/.test(name)) return { kind: "isolation", label: "単関節（アイソレーション）", note: "10〜15回の範囲で、フォームを保てる重量で行います。" };
