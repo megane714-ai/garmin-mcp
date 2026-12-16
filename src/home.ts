@@ -14,11 +14,17 @@
 
 import { loadBodyComps, evaluateBodyComp, type BodyComp } from "./bodycomp";
 import { japanTime } from "./report-settings";
+import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCookie, sessionValid, shell } from "./app-frame";
+
+export { appPage, makeSession, sessionCookie, sessionValid };
+import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { groupByPlan, planUpdates, withAdvice, type PlanUpdate } from "./plan-updates";
 import { estimateRecovery, latestCondition, type Condition } from "./recovery";
 import {
   ACTION_LABEL,
+  defaultRepRange,
+  exerciseProfile,
   EXPECTED_GROUPS,
   adviseExercises,
   applyAliases,
@@ -51,42 +57,14 @@ export interface HomeHooks {
   refreshCondition?: (now: Date) => Promise<void>;
 }
 
-const COOKIE = "home_session";
-const MAX_AGE = 30 * 86400;
+const jstDate = (d: Date): string => japanTime(d).date;
 const FAIL_KEY = "home:fails";
 const ICON_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlAAAC+0lEQVR42u3cu5HTUBSA4es7zh2ahAJwQEAHtEEZFEIZtEEHBBtAAZuwIRVAsAOzMFrttazXPef7I2bQeuyrz0fyQz6czpciDVUtgeAQHIJDcAgOwSE4BIfgEBwSHIJDcAgOwSE4BIfgEByCQ4JDcAgOwSE4BIfgEByCQ3BIcAgOwSE4BIfgEByCQ3AIDsEhwSE4BIfgEByCQ3AIDsEhOCQ49HLH2W/xzeev4xt8//DOunextnXle9+4jfawtnXle89HR2tb17/3fPSytk5IBYfgEByCQ3AIDsEhOASHik9lN+vXpy/P/dfh4/sM+2C3K3Dc56I83SAwkcYVcFiRc44/ffvxc66nV9SxMWGtTA7BITgEh+AQHIJDcEhwCA7BIThU0n6fo2S9dnKrj9NMDsEhOASH4BAcgkNwCA4JDsEhOFTSfvAW8xexd38ln8khOASH4BAcgkNwCA7BITgEhwSHOsBxeXVq3DLqj9S2P672tTI5VOJ/ZP/41Mn82+etK7DRpcLHjqZrbCLOOeSEVHAIDsEhwSE4BIfgEByKiOPaKxZjXuFYdnE16FxrWzd5DGR0sbZ1/cdARi9rezidL9ZdTkgFh+AY6eH+7uH+zt6FY0DG4L+VHQcZcEzkorw4OIDjahnQpMZh98NBT/Ejtbfu+PPrt7OD+HtrjzducnQsY97hkfMVcg18sFjuKZ7ER7RzjnEQ03bq4F9leIe+xj6gLH1+ENtHDX+qcePufHH7wD5q+Nel8w6PwVuL6qNmONWYvC8Ht3zORzwiC35NcLXFapHx352Zdgx6+le7orDQqVVNNTOu2rVbvU52WOnvuTX4Uig2kdr1zr5l34wPhvajRmAfNc8wuGUvjv9tVB+5rltpfHdk8psoJke6M4+cMly3MjAkfPMjL441z1TgcDUDHCmHR+axYXL8MzCMDThaR0LysWFyeJEChzc94RAciw8PYwMOwXH9tzSwgMPRpPjIXiaH4BAcgkNwCA7BITgEhwSH4BAcgkPb9Rvfx/kY/bXNBwAAAABJRU5ErkJggg==";
 
-const escapeHtml = (v: unknown): string => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const kgText = (kg: number): string => `${Math.round(kg * 100) / 100}kg`;
 const shortDate = (d: string): string => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
 const weekdayOf = (d: string): string => WEEKDAYS[new Date(`${d}T00:00:00Z`).getUTCDay()]!;
-
-// ---------------------------------------------------------------- sign-in (signed cookie)
-
-async function hmacHex(secret: string, message: string): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function sameText(a: string, b: string): Promise<boolean> {
-  const [x, y] = await Promise.all([hmacHex("cmp", a), hmacHex("cmp", b)]);
-  return x === y;
-}
-
-export async function makeSession(password: string, now: Date): Promise<string> {
-  const expires = Math.floor(now.getTime() / 1000) + MAX_AGE;
-  return `${expires}.${await hmacHex(password, `home:${expires}`)}`;
-}
-
-export async function sessionValid(cookieHeader: string | null, password: string, now: Date): Promise<boolean> {
-  const raw = (cookieHeader ?? "").split(";").map((s) => s.trim()).find((s) => s.startsWith(`${COOKIE}=`));
-  if (!raw) return false;
-  const [expires, sig] = raw.slice(COOKIE.length + 1).split(".");
-  if (!expires || !sig || !/^\d+$/.test(expires) || Number(expires) < now.getTime() / 1000) return false;
-  return sameText(sig, await hmacHex(password, `home:${expires}`));
-}
 
 // ---------------------------------------------------------------- data
 
@@ -109,6 +87,8 @@ export interface Data {
   holds: { exercise: string; until: string }[];
   /** Weekdays declared for the gym this week (0 = Sunday), or null. */
   gymDays: number[] | null;
+  /** Questions about exercises waiting for an answer (rest-pause, machine limit, end of a weight hold). */
+  questions: Question[];
 }
 
 function mondayOf(date: string): string {
@@ -160,6 +140,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     nextWeek: buildNextWeekPlan(today, planWeek, routine, targets, placement, split),
     body: body.slice(-12),
     goals,
+    questions: await pendingQuestions(kv, today),
     gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
@@ -315,8 +296,22 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、プランに入れる重量です。</div>`;
 }
 
+function questionCards(d: Data): string {
+  if (!d.questions.length) return "";
+  const cards = d.questions
+    .slice(0, 6)
+    .map(
+      (q) =>
+        `<div class="card warn"><div style="white-space:pre-wrap">${escapeHtml(q.text)}</div>${q.options
+          .map((o) => `<form method="post" action="/report/home" style="margin:0"><input type="hidden" name="action" value="answer"><input type="hidden" name="ex" value="${escapeHtml(q.exercise)}"><input type="hidden" name="kind" value="${q.kind}"><input type="hidden" name="value" value="${escapeHtml(o.value)}"><button>${escapeHtml(o.label)}</button></form>`)
+          .join("")}</div>`,
+    )
+    .join("");
+  return `<h2>確認（${d.questions.length}件）</h2>${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
+}
+
 function tabHome(d: Data, query: URLSearchParams): string {
-  return `${weekStrip(d)}
+  return `${weekStrip(d)}${questionCards(d)}
 <h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
 <h2>今日のおすすめ</h2>${suggestToday(d, query)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>プランの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
@@ -465,7 +460,7 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div>` : ""}</div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div><div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div>` : ""}</div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
@@ -525,62 +520,8 @@ ${group("送信と実行", [
   ])}`;
 }
 
-// ---------------------------------------------------------------- page shell
-
-const CSS = `
-:root{--bg:#0b0f17;--card:#141b29;--ink:#f1f5f9;--sub:#8b98ad;--line:#232d42;--accent:#3b9eff;--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--warnbg:#2a2110;--bar:#232d42}
-*{box-sizing:border-box}html{color-scheme:dark}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif;padding:max(10px,env(safe-area-inset-top)) 14px calc(84px + env(safe-area-inset-bottom))}
-main{max-width:34rem;margin:0 auto}header{display:flex;justify-content:space-between;align-items:center;margin:4px 0 6px}header h1{font-size:22px;margin:0}
-.gear{width:38px;height:38px;border-radius:50%;background:var(--card);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--ink);text-decoration:none;font-size:20px}
-h1{font-size:20px;margin:6px 0 2px}h2{font-size:13px;margin:22px 0 8px;color:var(--sub);letter-spacing:.06em;font-weight:600}h3{font-size:15px;margin:16px 0 6px}
-.sub{color:var(--sub);font-size:13px}.ink{color:var(--ink)}.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin:8px 0}
-.warn{background:var(--warnbg);border-color:#5b4513}.warn b:first-child{color:var(--warn)}.warn-t{color:var(--warn)}
-.linkcard{display:block;color:inherit;text-decoration:none}.linkcard .top{display:flex;justify-content:space-between;gap:8px}
-.row{display:flex;align-items:center;gap:10px;margin:8px 0}.row .name{width:3.6rem;font-weight:600}.row .num{min-width:4.6rem;text-align:right;font-size:13px;color:var(--sub);font-variant-numeric:tabular-nums}
-.rsub{margin:-4px 0 6px 3.4rem;font-size:12px}
-.bar{flex:1;height:12px;background:var(--bar);border-radius:6px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent);border-radius:6px}.bar i.done{background:var(--ok)}.bar i.mid{background:var(--warn)}.bar i.low{background:var(--bad)}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--bar);color:var(--ink);text-decoration:none}
-.chip.up{background:var(--ok);color:#06281c;font-weight:600}.chip.hold{background:var(--warn);color:#111}.chip.gray{background:var(--bar);color:var(--sub)}
-.up-t{color:var(--ok)}.dn-t{color:var(--warn)}svg.sp{vertical-align:middle}
-details{margin:8px 0}summary{cursor:pointer;list-style:none;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-radius:16px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
-summary::-webkit-details-marker{display:none}summary span{font-weight:400;font-size:13px;color:var(--sub)}
-details[open] summary{border-bottom-left-radius:0;border-bottom-right-radius:0}
-.ex{padding:11px 14px;background:var(--card);border:1px solid var(--line);border-top:none}.ex:last-child{border-radius:0 0 16px 16px}.ex.solo{border:1px solid var(--line);border-radius:14px;margin:8px 0}
-.ex .top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.ex .nm{font-weight:600;font-size:15px}.ex .sets{font-size:13px;color:var(--sub);margin-top:2px}
-.days{display:grid;grid-template-columns:repeat(auto-fill,minmax(7.6rem,1fr));gap:8px}.day{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:9px 11px;font-size:13px}.day b{font-size:14px}
-.big{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center}.big div{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 4px}.big b{display:block;font-size:22px}
-.big4{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;text-align:center}.big4 div{display:flex;flex-direction:column}.big4 b{font-size:20px}.big4 small,.big b small{font-size:12px;font-weight:400;color:var(--sub)}
-.bigno{font-size:34px;font-weight:700}.bigno small{font-size:16px;color:var(--sub);font-weight:400}
-.links{display:grid;grid-template-columns:1fr 1fr;gap:8px}.links a{display:block;text-align:center;padding:13px 6px;background:var(--card);border:1px solid var(--line);border-radius:14px;color:var(--accent);text-decoration:none;font-weight:600}
-.list a{display:flex;flex-direction:column;gap:2px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-top:none;color:var(--ink);text-decoration:none}.list a:first-child{border-top:1px solid var(--line);border-radius:16px 16px 0 0}.list a:last-child{border-radius:0 0 16px 16px}.list a:only-child{border-radius:16px}
-.seg{display:flex;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:3px;margin:8px 0}.seg a{flex:1;text-align:center;padding:8px 0;border-radius:9px;color:var(--sub);text-decoration:none;font-size:14px;font-weight:600}.seg a.on{background:var(--bar);color:var(--ink)}
-.strip{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:8px 0}.sd{display:flex;flex-direction:column;align-items:center;gap:2px;text-decoration:none;color:var(--sub);font-size:12px;padding:6px 0;border-radius:12px}.sd b{font-size:15px;color:var(--ink);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center}.sd.today b{background:var(--accent);color:#fff}.sd i{width:6px;height:6px;border-radius:50%;background:transparent}.sd.on i{background:var(--ok)}
-.back{display:inline-block;color:var(--accent);text-decoration:none;margin:6px 0}
-table.cmp{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;font-size:13px}table.cmp th,table.cmp td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left}table.cmp th{color:var(--sub);font-weight:600}
-nav.tabs{position:fixed;left:0;right:0;bottom:0;background:rgba(14,19,30,.94);backdrop-filter:blur(12px);border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
-nav.tabs a{flex:1;display:flex;flex-direction:column;align-items:center;gap:1px;color:var(--sub);text-decoration:none;font-size:11px;padding:4px 0;border-radius:12px}nav.tabs a svg{width:24px;height:24px}nav.tabs a.on{color:var(--accent)}
-input,button,select,textarea{font-size:16px;padding:.7rem;width:100%;margin:.3rem 0;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-family:inherit}button{background:var(--accent);color:#fff;border:none;font-weight:600}
-pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);padding:.8rem;border-radius:12px;font-size:13px;overflow-x:auto}
-td,th{padding:.4rem .3rem;border-bottom:1px solid var(--line);text-align:left;font-size:14px}table{border-collapse:collapse;width:100%}
-input.n{width:4.2rem;padding:.4rem}input.k{width:1.4rem;height:1.4rem;margin:0}fieldset{margin:1rem 0;border:1px solid var(--line);border-radius:12px}legend{font-weight:700;padding:0 .4rem}
-label{display:block;font-size:14px;color:var(--sub);margin-top:.5rem}a{color:var(--accent)}
-`;
-
-const ICONS: Record<string, string> = {
-  home: '<path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="currentColor"/>',
-  log: '<path d="M5 3h11l3 3v15H5z M8 9h8 M8 13h8 M8 17h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
-  analysis: '<path d="M5 20V11 M12 20V4 M19 20v-6" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>',
-  plan: '<path d="M4 6h16v14H4z M4 10h16 M8 3v5 M16 3v5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
-  body: '<circle cx="12" cy="5" r="2.5" fill="currentColor"/><path d="M12 9v6 M7 11h10 M9 21l3-6 3 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
-};
-
-const TABS: { key: string; label: string }[] = [
-  { key: "home", label: "ホーム" },
-  { key: "log", label: "記録" },
-  { key: "analysis", label: "分析" },
-  { key: "plan", label: "プラン" },
-  { key: "body", label: "体" },
-];
+const loginForm = (message = ""): string =>
+  `<h1>健康管理</h1><div class="sub">管理パスワードを、一度だけ入力してください（30日間、この端末で開けます）。</div>${message ? `<p><b>${escapeHtml(message)}</b></p>` : ""}<form method="post" action="/report/home"><input type="password" name="password" autocomplete="current-password" placeholder="管理パスワード" required><button>開く</button></form>`;
 
 export function renderTab(d: Data, query: URLSearchParams): { title: string; body: string; tab: string } {
   const tab = query.get("tab") ?? "home";
@@ -592,44 +533,12 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
     case "plan":
       return { title: "プラン", body: tabPlan(d), tab };
     case "body":
-      return { title: "体", body: tabBody(d), tab };
+      return { title: "ボディ", body: tabBody(d), tab };
     case "settings":
       return { title: "設定", body: tabSettings(), tab };
     default:
       return { title: "ホーム", body: tabHome(d, query), tab: "home" };
   }
-}
-
-const HEAD = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>健康管理</title>
-<link rel="manifest" href="/report/home.webmanifest"><link rel="apple-touch-icon" href="/report/home-icon.png"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="健康管理"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="theme-color" content="#0b0f17"><style>${CSS}</style></head><body><main>`;
-
-function shell(title: string, active: string, body: string, status = 200, cookie?: string, withNav = true): Response {
-  const nav = withNav
-    ? `<nav class="tabs">${TABS.map((t) => `<a href="/report/home?tab=${t.key}" class="${t.key === active ? "on" : ""}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[t.key]}</svg>${t.label}</a>`).join("")}</nav>`
-    : "";
-  const header = withNav ? `<header><h1>${escapeHtml(title)}</h1><a class="gear" href="/report/home?tab=settings" aria-label="設定">⚙</a></header>` : "";
-  const headers: Record<string, string> = {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-  };
-  if (cookie) headers["Set-Cookie"] = cookie;
-  return new Response(`${HEAD}${header}${body}</main>${nav}</body></html>`, { status, headers });
-}
-
-const loginForm = (message = ""): string =>
-  `<h1>健康管理</h1><div class="sub">管理パスワードを、一度だけ入力してください（30日間、この端末で開けます）。</div>${message ? `<p><b>${escapeHtml(message)}</b></p>` : ""}<form method="post" action="/report/home"><input type="password" name="password" autocomplete="current-password" placeholder="管理パスワード" required><button>開く</button></form>`;
-
-/** The same app frame for the older pages (settings, goals, ...): dark theme, header and bottom tabs. */
-export function appPage(title: string, body: string, status = 200, cookie?: string): Response {
-  return shell(title, "settings", `<a class="back" href="/report/home?tab=settings">‹ 設定</a>${body}`, status, cookie);
-}
-
-/** Cookie value that keeps the person signed in for 30 days (shared by the app screen and the settings pages). */
-export async function sessionCookie(password: string, now: Date): Promise<string> {
-  return `${COOKIE}=${await makeSession(password, now)}; Max-Age=${MAX_AGE}; Path=/report; HttpOnly; Secure; SameSite=Strict`;
 }
 
 export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png"];
@@ -666,6 +575,14 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     return shell(title, tab, body, 200, cookie);
   };
 
+  if (request.method === "POST" && (await sessionValid(request.headers.get("Cookie"), password, now))) {
+    const form = await request.formData();
+    if (String(form.get("action") ?? "") === "answer") {
+      await applyAnswer(kv, jstDate(now), String(form.get("ex") ?? ""), String(form.get("kind") ?? ""), String(form.get("value") ?? ""));
+      return new Response(null, { status: 303, headers: { Location: "/report/home", "Cache-Control": "no-store" } });
+    }
+    return render();
+  }
   if (request.method === "POST") {
     const fails = Number((await kv.get(FAIL_KEY)) ?? "0");
     if (fails >= 5) return shell("しばらくお待ちください", "home", "<h1>しばらくお待ちください</h1><p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429, undefined, false);
