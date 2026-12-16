@@ -8,6 +8,8 @@
  * isReportDue() every few minutes and sends each report when it is due, once per day.
  */
 
+import { appPage, sameText, sessionCookie, sessionValid } from "./app-frame";
+
 export type ReportKind = "weekly" | "daily";
 const KEYS: Record<ReportKind, { schedule: string; lastSent: string }> = {
   weekly: { schedule: "report:schedule", lastSent: "report:last-sent" },
@@ -72,6 +74,42 @@ export async function loadMorningSchedule(kv: KvLike): Promise<MorningSchedule> 
 export async function morningSummaryAllowed(kv: KvLike, weekday: number): Promise<boolean> {
   const schedule = await loadMorningSchedule(kv);
   return schedule.enabled && schedule.days.includes(weekday);
+}
+
+// ---------------------------------------------------------------- Morning check (questions and plan updates in one message)
+
+export interface DigestSchedule {
+  enabled: boolean;
+  /** Japan time. */
+  hour: number;
+  /** 0, 5, 10 ... 55 */
+  minute: number;
+}
+const DIGEST_KEY = "digest:schedule";
+const DEFAULT_DIGEST: DigestSchedule = { enabled: true, hour: 7, minute: 0 };
+
+export function normalizeDigest(value: unknown): DigestSchedule {
+  const raw = (value ?? {}) as Partial<DigestSchedule>;
+  const hour = Number.isInteger(raw.hour) && (raw.hour as number) >= 0 && (raw.hour as number) <= 23 ? (raw.hour as number) : DEFAULT_DIGEST.hour;
+  const minute = Number.isInteger(raw.minute) && (raw.minute as number) >= 0 && (raw.minute as number) <= 59 ? Math.floor((raw.minute as number) / 5) * 5 : DEFAULT_DIGEST.minute;
+  return { enabled: raw.enabled === undefined ? true : Boolean(raw.enabled), hour, minute };
+}
+
+export async function loadDigestSchedule(kv: KvLike): Promise<DigestSchedule> {
+  try {
+    const stored = await kv.get(DIGEST_KEY);
+    return stored ? normalizeDigest(JSON.parse(stored)) : { ...DEFAULT_DIGEST };
+  } catch {
+    return { ...DEFAULT_DIGEST };
+  }
+}
+
+/** True from the chosen time of the day on (the message itself is sent once a day). */
+export async function digestDue(kv: KvLike, now: Date): Promise<boolean> {
+  const schedule = await loadDigestSchedule(kv);
+  if (!schedule.enabled) return false;
+  const jst = new Date(now.getTime() + 9 * 3600 * 1000);
+  return jst.getUTCHours() * 60 + jst.getUTCMinutes() >= schedule.hour * 60 + schedule.minute;
 }
 
 // ---------------------------------------------------------------- Schedule
@@ -180,28 +218,12 @@ export async function sendTelegram(env: ReportEnv, text: string, replyMarkup?: u
 const escapeHtml = (text: string): string =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
-async function sameText(a: string, b: string): Promise<boolean> {
-  const hash = async (text: string): Promise<Uint8Array> => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
-  const [x, y] = await Promise.all([hash(a), hash(b)]);
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
-  return diff === 0;
+function page(body: string, status = 200): Response {
+  return appPage("送信の設定", body.replace(/^<h1>[^<]*<\/h1>\s*/, ""), status);
 }
 
-function page(body: string, status = 200): Response {
-  const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Report settings</title>
-<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:0 auto;padding:1rem;line-height:1.6}input[type=password],select,button{font-size:16px;padding:.6rem;width:100%;box-sizing:border-box;margin:.3rem 0}label.c{display:flex;align-items:center;gap:.7rem;padding:.55rem 0;border-bottom:1px solid #ccc}label.c input{width:1.4rem;height:1.4rem}</style></head><body>${body}</body></html>`;
-  return new Response(html, {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-    },
-  });
-}
+const PASSWORD_BLOCK = `<h2>管理パスワード</h2>
+<input type="password" name="password" autocomplete="current-password" required>`;
 
 const LABELS: Record<ReportKind, { title: string; prefix: string }> = {
   weekly: { title: "週報（1週間のまとめ）", prefix: "w" },
@@ -232,21 +254,35 @@ function morningSection(schedule: MorningSchedule): string {
 ${days}`;
 }
 
-function settingsForm(weekly: Schedule, daily: Schedule, morning: MorningSchedule, message = ""): Response {
+function digestSection(schedule: DigestSchedule): string {
+  const hours = Array.from({ length: 24 }, (_, h) => `<option value="${h}"${h === schedule.hour ? " selected" : ""}>${h}時</option>`).join("");
+  const minutes = Array.from({ length: 12 }, (_, i) => i * 5).map((m) => `<option value="${m}"${m === schedule.minute ? " selected" : ""}>${String(m).padStart(2, "0")}分</option>`).join("");
+  return `<h2>朝の確認（種目の確認・プランの更新）</h2>
+<p>現在の設定：<strong>${schedule.enabled ? `毎朝 ${schedule.hour}:${String(schedule.minute).padStart(2, "0")}` : "停止中"}</strong>。確認したいことがある日だけ、Telegramに1通届きます。答えは、ホームのボタンで行います。</p>
+<label class="c"><input type="checkbox" name="g_enabled" value="1"${schedule.enabled ? " checked" : ""}><span>有効にする</span></label>
+<label>送る時刻（日本時間）<select name="g_hour">${hours}</select></label>
+<label>分<select name="g_minute">${minutes}</select></label>`;
+}
+
+function settingsForm(weekly: Schedule, daily: Schedule, morning: MorningSchedule, digest: DigestSchedule, message = ""): Response {
   return page(`<h1>レポートの設定</h1>
 ${message ? `<p><strong>${escapeHtml(message)}</strong></p>` : ""}
 <p style="font-size:14px">どちらか片方だけでも、両方でも使えます。指定した時刻以降の最初の確認（15分ごと）で、その日に1回だけ送ります。日報は、夕方（12時以降）に送ると「その日」、朝に送ると「前日」の筋トレをまとめます。</p>
 <form method="post" action="/report/settings">
 ${scheduleSection("weekly", weekly)}
 ${scheduleSection("daily", daily)}
+${digestSection(digest)}
 ${morningSection(morning)}
-<h2>管理パスワード</h2>
-<input type="password" name="password" autocomplete="current-password" required>
+${PASSWORD_BLOCK}
 <button type="submit" name="action" value="save">保存する</button>
 <button type="submit" name="action" value="daily_everyday">日報を毎日（21時）に設定する</button>
 <button type="submit" name="action" value="test">テスト送信（Telegramに1通送る）</button>
 </form>
 <p style="font-size:14px"><a href="/report/run">実行</a> ・ <a href="/report/goals">目標</a> ・ <a href="/report/log">ジム記録</a> ・ <a href="/report/exercises">種目の設定</a></p>`);
+}
+
+function readDigest(form: FormData): DigestSchedule {
+  return normalizeDigest({ enabled: form.get("g_enabled") === "1", hour: Number(form.get("g_hour")), minute: Number(form.get("g_minute")) });
 }
 
 function readMorning(form: FormData): MorningSchedule {
@@ -273,38 +309,57 @@ export async function handleReportSettings(request: Request, env: ReportEnv, kv:
   const url = new URL(request.url);
   if (url.pathname !== "/report/settings") return null;
   if (!env.MCP_ADMIN_PASSWORD) return page("<h1>未設定</h1><p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
+  const now = new Date();
+  // signed in on the app screen: no password box, no password question (a correct password here also signs in for 30 days)
+  const signedIn = await sessionValid(request.headers.get("Cookie"), env.MCP_ADMIN_PASSWORD, now);
+  const state = { signedIn, passwordAccepted: false };
+  const response = await settingsRoutes(request, env, kv, state);
+  if (!signedIn && !state.passwordAccepted) return response;
+  const headers = new Headers(response.headers);
+  let html = await response.text();
+  if (signedIn) html = html.split(PASSWORD_BLOCK).join("");
+  else headers.append("Set-Cookie", await sessionCookie(env.MCP_ADMIN_PASSWORD, now));
+  return new Response(html, { status: response.status, headers });
+}
+
+async function settingsRoutes(request: Request, env: ReportEnv, kv: KvLike, state: { signedIn: boolean; passwordAccepted: boolean }): Promise<Response> {
   const weekly = await loadSchedule(kv, "weekly");
   const daily = await loadSchedule(kv, "daily");
   const morning = await loadMorningSchedule(kv);
-  if (request.method === "GET") return settingsForm(weekly, daily, morning);
+  const digest = await loadDigestSchedule(kv);
+  if (request.method === "GET") return settingsForm(weekly, daily, morning, digest);
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
 
-  const fails = Number((await kv.get(FAIL_KEY)) ?? "0");
-  if (fails >= MAX_FAILS) return page("<h1>しばらくお待ちください</h1><p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
-
   const form = await request.formData();
-  if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD))) {
-    await kv.put(FAIL_KEY, String(fails + 1), { expirationTtl: LOCK_SECONDS });
-    return settingsForm(weekly, daily, morning, "パスワードが違います。");
+  if (!state.signedIn) {
+    const fails = Number((await kv.get(FAIL_KEY)) ?? "0");
+    if (fails >= MAX_FAILS) return page("<h1>しばらくお待ちください</h1><p>パスワードの誤りが続いたため、15分間ロックしました。</p>", 429);
+    if (!(await sameText(String(form.get("password") ?? ""), env.MCP_ADMIN_PASSWORD!))) {
+      await kv.put(FAIL_KEY, String(fails + 1), { expirationTtl: LOCK_SECONDS });
+      return settingsForm(weekly, daily, morning, digest, "パスワードが違います。");
+    }
+    await kv.put(FAIL_KEY, "0", { expirationTtl: 60 });
+    state.passwordAccepted = true;
   }
-  await kv.put(FAIL_KEY, "0", { expirationTtl: 60 });
 
   const action = String(form.get("action") ?? "save");
   const nextWeekly = readSchedule(form, "weekly");
   let nextDaily = readSchedule(form, "daily");
   const nextMorning = readMorning(form);
+  const nextDigest = readDigest(form);
 
   if (action === "test") {
     const result = await sendTelegram(env, `テスト送信です。\n週報：${describeSchedule(nextWeekly)}\n日報：${describeSchedule(nextDaily)}（日本時間）`);
-    return settingsForm(weekly, daily, morning, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
+    return settingsForm(weekly, daily, morning, digest, result.ok ? "テストを送りました。Telegramを確認してください。" : result.detail);
   }
   if (action === "daily_everyday") nextDaily = { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], hour: 21 };
 
   await kv.put(KEYS.weekly.schedule, JSON.stringify(nextWeekly));
   await kv.put(KEYS.daily.schedule, JSON.stringify(nextDaily));
   await kv.put(MORNING_KEY, JSON.stringify(nextMorning));
+  await kv.put(DIGEST_KEY, JSON.stringify(nextDigest));
   const empty = [nextWeekly, nextDaily, nextMorning].some((x) => x.enabled && !x.days.length);
-  return settingsForm(nextWeekly, nextDaily, nextMorning, empty ? "保存しました。ただし、曜日が1つも選ばれていないレポートは、送られません。" : "保存しました。");
+  return settingsForm(nextWeekly, nextDaily, nextMorning, nextDigest, empty ? "保存しました。ただし、曜日が1つも選ばれていないレポートは、送られません。" : "保存しました。");
 }
 
 // ---- END OF report-settings.ts ----
