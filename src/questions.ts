@@ -6,7 +6,9 @@
 import {
   adviseExercises,
   loadExerciseSettings,
-  loadWorkoutsNamed,
+  detectWarmups,
+  loadWorkoutsNamedAll,
+  stripWarmups,
   saveExerciseSettings,
   shiftDate,
   type ExerciseAdvice,
@@ -20,22 +22,34 @@ export interface ExerciseState {
   advice: ExerciseAdvice[];
   settings: ExerciseSettings;
   machineLike: Set<string>;
+  /** Exercises whose latest session starts with rising light sets that look like warm-ups. */
+  warmups: Map<string, { count: number; weights: number[] }>;
 }
 
 export async function exerciseState(kv: KvLike, today: string): Promise<ExerciseState> {
-  const workouts = await loadWorkoutsNamed(kv, shiftDate(today, -21));
+  const all = await loadWorkoutsNamedAll(kv, shiftDate(today, -21));
   const settings = await loadExerciseSettings(kv);
+  const workouts = stripWarmups(all, settings);
+  const warmups = new Map<string, { count: number; weights: number[] }>();
+  for (const w of [...all].sort((a, b) => a.date.localeCompare(b.date))) {
+    for (const e of w.exercises) {
+      const count = detectWarmups(e.sets);
+      if (count) warmups.set(e.exercise, { count, weights: e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0).slice(0, count).map((s) => s.weightKg as number) });
+      else warmups.delete(e.exercise);
+    }
+  }
   const machineLike = new Set<string>();
   for (const w of workouts) if (w.source === "manual" || w.venue === "gym") for (const e of w.exercises) machineLike.add(e.exercise);
-  return { advice: adviseExercises(workouts, settings, today), settings, machineLike };
+  return { advice: adviseExercises(workouts, settings, today), settings, machineLike, warmups };
 }
 
-export type QuestionKind = "rp" | "mx" | "hd";
+export type QuestionKind = "wu" | "rp" | "mx" | "hd";
 
 /** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
 export function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): QuestionKind | null {
   if (a.lastDate < shiftDate(today, -7)) return null;
   const setting = state.settings[a.exercise] ?? {};
+  if (state.warmups.has(a.exercise) && !setting.wuAsked && setting.warmupSets === undefined) return "wu";
   if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
   if (!setting.rpAsked && setting.style === undefined) return "rp";
   if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
@@ -49,7 +63,12 @@ export interface Question {
   options: { label: string; value: string }[];
 }
 
-export function describeQuestion(a: ExerciseAdvice, kind: QuestionKind): Question {
+export function describeQuestion(a: ExerciseAdvice, kind: QuestionKind, state?: ExerciseState): Question {
+  if (kind === "wu") {
+    const w = state?.warmups.get(a.exercise);
+    const list = w ? w.weights.map((kg) => `${kg}kg`).join("→") : "";
+    return { exercise: a.exercise, kind, text: `「${a.exercise}」の最初の${w?.count ?? 2}セット（${list}）は、ウォームアップですか？\nウォームアップは、重量アップの提案やセット数の集計から、除きます（毎回の本数は、自動で見分けます）。`, options: [{ label: "はい、ウォームアップ", value: "1" }, { label: "いいえ、全部本番セット", value: "0" }] };
+  }
   if (kind === "hd") {
     return { exercise: a.exercise, kind, text: `「${a.exercise}」の、重量の据え置き期間が終わりました（${a.currentWeightKg}kg、全セット${a.repRange[1]}回）。\n重量を上げてよいですか？`, options: [{ label: "上げる", value: "0" }, { label: "もう4週間据え置く", value: "1" }] };
   }
@@ -70,7 +89,7 @@ export async function pendingQuestions(kv: KvLike, today: string): Promise<Quest
   const out: Question[] = [];
   for (const a of [...state.advice].sort((x, y) => y.lastDate.localeCompare(x.lastDate))) {
     const kind = questionFor(a, state, today);
-    if (kind) out.push(describeQuestion(a, kind));
+    if (kind) out.push(describeQuestion(a, kind, state));
   }
   return out;
 }
@@ -82,7 +101,12 @@ export async function applyAnswer(kv: KvLike, today: string, exercise: string, k
   const name = exercise;
   const current = { ...(state.settings[name] ?? {}) };
   let done: string;
-  if (kind === "rp") {
+  if (kind === "wu") {
+    current.wuAsked = true;
+    if (value === "0") current.warmupSets = 0;
+    else delete current.warmupSets;
+    done = value === "0" ? `✅「${name}」は、全セットを本番セットとして扱います。` : `✅「${name}」は、最初の軽いセットをウォームアップとして除きます。`;
+  } else if (kind === "rp") {
     current.rpAsked = true;
     delete current.style;
     if (value === "1") current.style = "restpause";
