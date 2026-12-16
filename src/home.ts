@@ -24,7 +24,8 @@ import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type H
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
-import { estimateRecovery, latestCondition, type Condition } from "./recovery";
+import { deloadCheck, describeRecord, detectRecords, restAnalysis, restText as restClock, type DeloadCheck, type PersonalRecord, type RestRow } from "./insights";
+import { estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
 import {
   ACTION_LABEL,
   defaultRepRange,
@@ -103,6 +104,9 @@ export interface Data {
   homeReadings: HomeReading[];
   baseline: Baseline | null;
   /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
+  records: PersonalRecord[];
+  deload: DeloadCheck;
+  rest: RestRow[];
   phase: PhaseState | null;
   assessment: Assessment | null;
   coach: { brief: string | null; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
@@ -230,6 +234,9 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    records: detectRecords(split, today, 3),
+    deload: deloadCheck(split, (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null), today),
+    rest: restAnalysis(split, today),
     phase: await loadPhase(kv),
     assessment: assessBodyGoal(bodyBaseline(body, homeReadings, today), goals.long, today),
     coach: {
@@ -347,6 +354,33 @@ function progressBars(d: Data): string {
 
 const stateText = (s: string): string => (s === "ready" ? "回復" : s === "recovering" ? "回復中" : s === "fresh_work" ? "疲労あり" : "未実施");
 
+function recoveryDonuts(d: Data): string {
+  const R = 24;
+  const C = 2 * Math.PI * R;
+  return `<div class="donuts">${d.recovery
+    .map((r) => {
+      const color = r.state === "ready" || r.state === "untrained" ? "var(--ok)" : r.state === "recovering" ? "var(--warn)" : "var(--bad)";
+      const pct = r.state === "untrained" ? 100 : Math.max(0, Math.min(100, r.percent));
+      return `<div class="dn"><svg viewBox="0 0 60 60" role="img" aria-label="${escapeHtml(r.group)} ${r.state === "untrained" ? "未実施" : `${r.percent}%`}"><circle cx="30" cy="30" r="${R}" fill="none" stroke="var(--bar)" stroke-width="7"/><circle cx="30" cy="30" r="${R}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${Math.round((C * pct) / 100 * 10) / 10} ${Math.round(C * 10) / 10}" transform="rotate(-90 30 30)"${r.state === "untrained" ? ' opacity="0.35"' : ""}/><text x="30" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink)">${r.state === "untrained" ? "－" : r.percent}</text></svg><b>${escapeHtml(r.group)}</b></div>`;
+    })
+    .join("")}</div><div class="sub" style="margin-top:8px">数字は回復度（％）の目安です。緑＝回復、黄＝回復中、赤＝疲労あり。</div>`;
+}
+
+function insightCards(d: Data): string {
+  const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
+  const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
+  return rec + del;
+}
+
+function restCard(d: Data): string {
+  if (!d.rest.length) return `<div class="card sub">休憩時間の記録が、まだ足りません（各種目で、2セット以上の休憩が記録された日が必要です）。</div>`;
+  const rows = d.rest
+    .slice(0, 12)
+    .map((r) => `<tr><td>${escapeHtml(r.exercise)}</td><td>${restClock(r.averageSec)}</td><td>${restClock(r.recentSec)}</td><td>${r.flag === "long" ? '<span class="chip hold">長め</span>' : r.flag === "short" ? '<span class="chip gray">短め</span>' : ""}</td></tr>`)
+    .join("");
+  return `<div class="card"><table><tr><th>種目</th><th>平均</th><th>直近3回</th><th></th></tr>${rows}</table><div class="sub" style="margin-top:8px">セット間の休憩の平均です（直近60日）。「長め」は、全種目の中央値の1.4倍以上です。意図した休憩（重い種目は長く、など）かどうかを、見てください。</div></div>`;
+}
+
 function recoveryList(d: Data): string {
   return d.recovery
     .map((r) => {
@@ -455,7 +489,8 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 
 function tabHome(d: Data, query: URLSearchParams): string {
   return `${weekStrip(d)}${coachCard(d)}${questionCards(d)}
-<h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
+${insightCards(d)}<h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
+<h2>筋肉の回復</h2><div class="card">${recoveryDonuts(d)}</div>
 <h2>今日のおすすめ</h2>${suggestToday(d, query)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>プランの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
@@ -566,7 +601,8 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
 <h2>総ボリューム（重量×回数）</h2><div class="card"><div class="sub">${range.key === "1w" ? "1日あたりの平均" : "1週あたりの平均"}</div><div class="bigno">${perUnit.toLocaleString("ja-JP")}<small>kg</small></div><div class="sub">${shortDate(from)}〜${shortDate(d.today)}・${trainedDays}日実施・合計${Math.round(total).toLocaleString("ja-JP")}kg</div>${barChart(bars, "（kg）")}</div>
 <h2>部位別のセット数</h2><div class="card">${groupRows}</div>
 <h2>種目の推移</h2>${exercise}
-<h2>筋肉の回復の目安</h2><div class="card">${recoveryList(d)}<div class="sub" style="margin-top:8px">「何を、何セット行ったか」と「経過時間」から計算した<b>目安</b>です（補助的に使う筋肉は、少なめに数えています）。睡眠が6時間未満、Body Batteryが低い、HRVが乱れている日は、回復を遅めに見積もります。実際の回復には個人差があるので、感覚と合わせて使ってください。</div></div>`;
+<h2>休憩時間</h2>${restCard(d)}
+<h2>筋肉の回復の目安</h2><div class="card">${recoveryDonuts(d)}<div style="margin-top:12px">${recoveryList(d)}</div><div class="sub" style="margin-top:8px">「何を、何セット行ったか」と「経過時間」から計算した<b>目安</b>です（補助的に使う筋肉は、少なめに数えています）。睡眠が6時間未満、Body Batteryが低い、HRVが乱れている日は、回復を遅めに見積もります。実際の回復には個人差があるので、感覚と合わせて使ってください。</div></div>`;
 }
 
 /** "12kg×12回×3 → 11kg×12回×3": consecutive sets with the same weight and reps are one block, as the plan on the watch has them. */
@@ -747,6 +783,15 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
 export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png"];
 
 /** The plans whose weight probably needs updating (for the Telegram notice). */
+/** Records and a lighter-week suggestion for the morning notice. */
+export async function currentInsights(kv: KvLike, now: Date): Promise<{ records: PersonalRecord[]; deload: DeloadCheck }> {
+  const today = japanTime(now).date;
+  const [raw, aliases, overrides] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv)]);
+  const split = splitMixedWorkouts(applyAliases(raw, aliases), overrides);
+  const conditions = (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null);
+  return { records: detectRecords(split, today, 3), deload: deloadCheck(split, conditions, today) };
+}
+
 export async function currentPlanUpdates(kv: KvLike, now: Date): Promise<PlanUpdate[]> {
   const today = japanTime(now).date;
   const [raw, aliases, overrides, settings] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv), loadExerciseSettings(kv)]);
