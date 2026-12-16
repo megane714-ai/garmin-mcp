@@ -138,11 +138,11 @@ export function linkify(text: string, origin: string | null): string {
 
 /** Buttons added under a report that has proposals or requests. */
 export function reportButtons(text: string, origin: string | null): Markup | null {
-  if (!/■AIからの提案|■設定のお願い/.test(text)) return null;
+  if (!/■AIからの提案|■設定のお願い/.test(text)) return origin ? { inline_keyboard: [[{ text: "ホームを開く", url: `${origin}/report/home` }]] } : null;
   const row: Button[] = [{ text: "提案を見る", callback_data: "cmd:suggest" }];
   if (/■設定のお願い/.test(text)) row.push({ text: "部位を選ぶ", callback_data: "cmd:parts" });
   const rows: Button[][] = [row];
-  if (origin) rows.push([{ text: "設定ページを開く", url: `${origin}/report/suggest` }]);
+  if (origin) rows.push([{ text: "設定ページを開く", url: `${origin}/report/suggest` }, { text: "ホームを開く", url: `${origin}/report/home` }]);
   return { inline_keyboard: rows };
 }
 
