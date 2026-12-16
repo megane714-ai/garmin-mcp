@@ -17,6 +17,7 @@ import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { handleHome } from "./home";
+import { extractCondition, hasCondition, saveCondition } from "./recovery";
 import { askExerciseQuestions, notifyPlanUpdates, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
@@ -323,6 +324,17 @@ async function collectDailyRows(garmin: GarminApi, from: string, to: string): Pr
   return rows;
 }
 
+/** Keeps the day's sleep / Body Battery / HRV, so the app screen and the muscle-recovery estimate can use them. */
+async function keepCondition(kv: KvLike, date: string, recovery: Json | null, now: Date): Promise<void> {
+  try {
+    if (!recovery) return;
+    const condition = extractCondition(date, recovery);
+    if (hasCondition(condition)) await saveCondition(kv, condition, now);
+  } catch {
+    // the report does not depend on it
+  }
+}
+
 /** Last night's sleep, HRV and today's Body Battery: the short version for the daily report. */
 async function collectDailyRecovery(env: ReportJobEnv, today: string): Promise<Json | null> {
   const garmin = garminFor(env) as unknown as GarminApi & { getAccessToken(): Promise<string> };
@@ -420,6 +432,7 @@ export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<Da
   const weekStart = addDays(date, -((weekday + 6) % 7)); // Monday
   const all = await loadWorkoutsNamed(kv, addDays(weekStart, -7 - HISTORY_DAYS));
   const [recovery, body] = await Promise.all([collectDailyRecovery(env, jst.date), collectBody(env)]);
+  await keepCondition(kv, jst.date, recovery, now);
   return buildDailyFacts({
     date,
     weekStart,
@@ -971,7 +984,12 @@ async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike): Promis
  */
 export async function handleReportAdmin(request: Request, env: ReportJobEnv, kvBinding: KvLike): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  const home = await handleHome(request, env, kvBinding);
+  const home = await handleHome(request, env, kvBinding, new Date(), {
+    refreshCondition: async (at) => {
+      const date = japanTime(at).date;
+      await keepCondition(kvBinding, date, await collectDailyRecovery(env, date), at);
+    },
+  });
   if (home) return home;
   if (path === "/report/diag") return diagnose(request, env, kvBinding);
   if (path === "/telegram/webhook") return handleTelegramWebhook(request, env, kvBinding, undefined, new Date(), { refreshSuggestions: async () => void (await gatherFacts(env, new Date())) });
