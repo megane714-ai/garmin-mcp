@@ -17,10 +17,12 @@ import { japanTime } from "./report-settings";
 import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCookie, sessionValid, shell } from "./app-frame";
 
 export { appPage, makeSession, sessionCookie, sessionValid };
+import { askAi, type LlmEnv } from "./weekly-report";
+import { askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
-import { groupByPlan, planUpdates, withAdvice, type PlanUpdate } from "./plan-updates";
+import { groupByPlan, planUpdates, withAdvice, type PlanUpdate, describePlanUpdate } from "./plan-updates";
 import { estimateRecovery, latestCondition, type Condition } from "./recovery";
 import {
   ACTION_LABEL,
@@ -49,7 +51,7 @@ import {
   type StoredWorkout,
 } from "./weekly-report";
 
-export interface HomeEnv {
+export interface HomeEnv extends LlmEnv {
   MCP_ADMIN_PASSWORD?: string;
 }
 
@@ -58,6 +60,8 @@ export interface HomeHooks {
   refreshCondition?: (now: Date) => Promise<void>;
   /** Reads the home scale's recent weigh-ins and keeps them (called when the saved ones are older than a few hours). */
   refreshBody?: (now: Date) => Promise<void>;
+  /** The AI call (tests replace it). */
+  ai?: typeof askAi;
 }
 
 const jstDate = (d: Date): string => japanTime(d).date;
@@ -95,11 +99,68 @@ export interface Data {
   /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
   homeReadings: HomeReading[];
   baseline: Baseline | null;
+  coach: { brief: string | null; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
 }
 
 function mondayOf(date: string): string {
   const day = new Date(`${date}T00:00:00Z`).getUTCDay();
   return shiftDate(date, -((day + 6) % 7));
+}
+
+const WEATHER_KEY = "coach:weather";
+
+async function cachedWeather(kv: KvLike, today: string): Promise<Weather | null> {
+  try {
+    const c = JSON.parse((await kv.get(WEATHER_KEY)) ?? "null") as { date: string; weather: Weather } | null;
+    return c && c.date === today ? c.weather : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Today's weather for the saved place (kept for the day; refreshed when asked). */
+export async function ensureWeather(kv: KvLike, today: string, refresh = false): Promise<Weather | null> {
+  if (!refresh) {
+    const cached = await cachedWeather(kv, today);
+    if (cached) return cached;
+  }
+  const weather = await fetchWeather(await loadPlace(kv));
+  if (weather) await kv.put(WEATHER_KEY, JSON.stringify({ date: today, weather }), { expirationTtl: 2 * 86400 });
+  return weather;
+}
+
+/** Everything the coach is told, from the app's own data (the AI writes words only). */
+export function coachContext(d: Data, weather: Weather | null): CoachContext {
+  const gym = gymContext(d.named, d.today, d.gymDays);
+  const pick = packForTime(candidatePlans(d.named, d.recovery, d.progress, d.today), 60, gym);
+  const weekday = ["日", "月", "火", "水", "木", "金", "土"][new Date(`${d.today}T00:00:00Z`).getUTCDay()]!;
+  const c = d.condition;
+  return {
+    date: d.today,
+    weekday,
+    condition: c ? { sleepHours: c.sleepHours, sleepScore: c.sleepScore, bodyBatteryWake: c.bodyBatteryWake, hrv: c.hrv, hrvStatus: c.hrvStatus, restingHr: c.restingHr, stress: c.stress, date: c.date } : null,
+    recovery: d.recovery.map((r) => ({ group: r.group, percent: r.percent, state: r.state, daysSince: r.daysSince })),
+    todayPick: { minutes: pick.minutes, note: pick.note, plans: pick.picked.map((p) => ({ plan: p.plan, minutes: p.minutes, groups: p.groups, readiness: p.readiness, remainingSets: p.remainingSets })) },
+    gym,
+    week: d.progress.map((g) => ({ group: g.group, done: g.setsSoFar, target: g.targetSets })),
+    advice: d.advice.map((a) => ({ exercise: a.exercise, action: a.action, currentWeightKg: a.currentWeightKg, nextWeightKg: a.nextWeightKg, repRange: a.repRange, lastSets: a.lastSets })),
+    planUpdates: d.updates.map((u) => describePlanUpdate(u)),
+    body: d.baseline ? { weightKg: d.baseline.weightKg, bodyFatPercent: d.baseline.bodyFatPercent, muscleMassKg: d.baseline.muscleMassKg, note: describeBaseline(d.baseline) } : null,
+    goals: (Object.values(d.goals ?? {}) as ({ title?: string } | null)[]).flatMap((g) => (g && g.title ? [g.title] : [])),
+    weather,
+  };
+}
+
+/** Writes today's word (once a day unless forced). Returns the text, or null when the AI is not available. */
+export async function ensureBrief(env: HomeEnv, kv: KvLike, now: Date, force = false, call?: typeof askAi): Promise<string | null> {
+  const today = japanTime(now).date;
+  if (!force) {
+    const have = await loadBrief(kv, today);
+    if (have) return have;
+  }
+  const d = await gather(kv, now);
+  const weather = await ensureWeather(kv, today, force);
+  return generateBrief(env, kv, coachContext(d, weather), call);
 }
 
 export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Promise<Data> {
@@ -159,6 +220,13 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    coach: {
+      brief: await loadBrief(kv, today),
+      weather: await cachedWeather(kv, today),
+      pending: (await loadProposals(kv)).filter((p) => p.status === "pending"),
+      chat: (await loadChat(kv)).slice(-8),
+      place: await loadPlace(kv),
+    },
     gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
@@ -328,8 +396,42 @@ function questionCards(d: Data): string {
   return `<h2>確認（${d.questions.length}件）</h2>${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
 }
 
+const postForm = (fields: Record<string, string>, label: string, cls = ""): string =>
+  `<form method="post" action="/report/home" style="margin:0">${Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${k}" value="${escapeHtml(v)}">`).join("")}<button${cls ? ` class="${cls}"` : ""}>${escapeHtml(label)}</button></form>`;
+
+function weatherText(w: Weather | null): string {
+  return w ? `${escapeHtml(w.place)}　${escapeHtml(w.label)}　${w.minC}〜${w.maxC}℃${w.rainPercent !== null ? `　降水${w.rainPercent}%` : ""}` : "";
+}
+
+function coachCard(d: Data): string {
+  const c = d.coach;
+  const body = c.brief
+    ? `<div style="line-height:1.7">${escapeHtml(c.brief)}</div>`
+    : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
+  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:8px"><b>コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
+}
+
+function proposalCard(p: Proposal): string {
+  return `<div class="card warn"><b>${escapeHtml(describeProposal(p))}</b><div class="sub">${escapeHtml(p.reason)}</div><div style="display:flex;gap:8px">${postForm({ action: "coach-decide", id: p.id, decision: "yes" }, "承認して反映")}${postForm({ action: "coach-decide", id: p.id, decision: "no" }, "見送る", "ghost")}</div></div>`;
+}
+
+function tabCoach(d: Data, query: URLSearchParams): string {
+  const c = d.coach;
+  const msg = query.get("msg");
+  const chat = c.chat.length
+    ? c.chat.map((t) => `<div class="card" style="${t.role === "user" ? "margin-left:2rem" : "margin-right:1rem"}"><div class="sub">${t.role === "user" ? "旦那様" : "コーチ"}</div><div style="white-space:pre-wrap;line-height:1.7">${escapeHtml(t.text)}</div></div>`).join("")
+    : `<div class="card sub">記録・体の状態・計画について、何でも聞いてください。例：「今日は胸と三頭、どこまでやるべき？」「肩の重量が伸びない。どうすればいい？」</div>`;
+  return `${msg ? `<div class="card"><b>${escapeHtml(msg.slice(0, 200))}</b></div>` : ""}
+${c.brief ? `<div class="card"><div class="sub">今日の一言${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div><div style="line-height:1.7">${escapeHtml(c.brief)}</div></div>` : ""}
+${c.pending.length ? `<h2>承認待ちの提案</h2>${c.pending.map(proposalCard).join("")}` : ""}
+<h2>相談</h2>${chat}
+<form method="post" action="/report/home"><input type="hidden" name="action" value="coach-ask"><textarea name="question" rows="3" maxlength="500" placeholder="聞きたいことを書く" required style="width:100%"></textarea><button>送る</button><div class="sub">返事まで、30秒〜1分ほどかかることがあります。</div></form>
+<h2>天気の場所</h2><form method="post" action="/report/home"><input type="hidden" name="action" value="coach-place"><input name="place" value="${escapeHtml(c.place.name)}" placeholder="市区町村名（例：福岡）"><button class="ghost">場所を変える</button></form>
+${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")}`;
+}
+
 function tabHome(d: Data, query: URLSearchParams): string {
-  return `${weekStrip(d)}${questionCards(d)}
+  return `${weekStrip(d)}${coachCard(d)}${questionCards(d)}
 <h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
 <h2>今日のおすすめ</h2>${suggestToday(d, query)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>プランの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
@@ -561,6 +663,8 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
       return { title: "プラン", body: tabPlan(d), tab };
     case "body":
       return { title: "ボディ", body: tabBody(d), tab };
+    case "coach":
+      return { title: "コーチ", body: tabCoach(d, query), tab };
     case "settings":
       return { title: "設定", body: tabSettings(), tab };
     default:
@@ -607,6 +711,27 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (String(form.get("action") ?? "") === "answer") {
       await applyAnswer(kv, jstDate(now), String(form.get("ex") ?? ""), String(form.get("kind") ?? ""), String(form.get("value") ?? ""));
       return new Response(null, { status: 303, headers: { Location: "/report/home", "Cache-Control": "no-store" } });
+    }
+    const action = String(form.get("action") ?? "");
+    const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
+    if (action === "coach-brief") {
+      const text = await ensureBrief(env, kv, now, true, hooks.ai);
+      return new Response(null, { status: 303, headers: { Location: "/report/home" + (text ? "" : "?tab=coach&msg=" + encodeURIComponent("AIが今は使えません。少し待って、もう一度試してください。")), "Cache-Control": "no-store" } });
+    }
+    if (action === "coach-ask") {
+      const data = await gather(kv, now, hooks);
+      const weather = await ensureWeather(kv, data.today);
+      const result = await askCoach(env, kv, now, coachContext(data, weather), String(form.get("question") ?? ""), hooks.ai);
+      return back(result.ok ? "" : `答えを作れませんでした（${result.error}）。少し待って、もう一度送ってください。`);
+    }
+    if (action === "coach-decide") {
+      const done = await decideProposal(kv, String(form.get("id") ?? ""), String(form.get("decision") ?? "") === "yes", jstDate(now));
+      return back(done ?? "この提案は、すでに処理されています。");
+    }
+    if (action === "coach-place") {
+      const place = await setPlaceByName(kv, String(form.get("place") ?? ""));
+      if (place) await ensureWeather(kv, jstDate(now), true);
+      return back(place ? `天気の場所を「${place.name}」にしました。` : "その場所が見つかりませんでした。市区町村名で試してください。");
     }
     return render();
   }
