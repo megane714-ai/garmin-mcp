@@ -14,6 +14,7 @@
 
 import { loadBodyComps, evaluateBodyComp, type BodyComp } from "./bodycomp";
 import { japanTime } from "./report-settings";
+import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { groupByPlan, planUpdates, withAdvice, type PlanUpdate } from "./plan-updates";
 import { estimateRecovery, latestCondition, type Condition } from "./recovery";
 import {
@@ -106,6 +107,8 @@ export interface Data {
   body: BodyComp[];
   goals: Awaited<ReturnType<typeof loadGoals>>;
   holds: { exercise: string; until: string }[];
+  /** Weekdays declared for the gym this week (0 = Sunday), or null. */
+  gymDays: number[] | null;
 }
 
 function mondayOf(date: string): string {
@@ -157,6 +160,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     nextWeek: buildNextWeekPlan(today, planWeek, routine, targets, placement, split),
     body: body.slice(-12),
     goals,
+    gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
 }
@@ -281,19 +285,40 @@ function weekStrip(d: Data): string {
     .join("")}</div>`;
 }
 
-/** The muscle group that is recovered and has the most sets left this week. */
-function suggestToday(d: Data): string {
-  const rec = new Map(d.recovery.map((r) => [r.group, r]));
-  const open = d.progress.filter((g) => g.remainingSets > 0 && (rec.get(g.group)?.percent ?? 100) >= 70).sort((a, b) => b.remainingSets - a.remainingSets);
-  if (!open.length) return `<div class="card"><span class="up-t">✔</span> 今週の目標セットは、ほぼ達成しています。回復を優先する日にできます。</div>`;
-  const top = open.slice(0, 3);
-  return `<div class="card">${top.map((g) => `<div class="row"><span class="name">${escapeHtml(g.group)}</span><span class="sub" style="flex:1">残り${g.remainingSets}セット・回復${rec.get(g.group)?.state === "untrained" ? "済み" : `${rec.get(g.group)?.percent}%`}</span></div>`).join("")}<div class="sub">回復の目安が高く、今週の残りが多い部位です。</div></div>`;
+const MINUTE_CHOICES = [30, 45, 60, 90];
+
+/** Today's pick from the watch's own plans, for the time the person has. */
+function suggestToday(d: Data, query: URLSearchParams): string {
+  const asked = Number(query.get("min"));
+  const minutes = MINUTE_CHOICES.includes(asked) ? asked : 60;
+  const all = candidatePlans(d.named, d.recovery, d.progress, d.today);
+  const gym = gymContext(d.named, d.today, d.gymDays);
+  const pick = packForTime(all, minutes, gym);
+  const picked = pick.picked;
+  const seg = `<div class="seg">${MINUTE_CHOICES.map((m) => `<a class="${m === minutes ? "on" : ""}" href="/report/home?tab=home&min=${m}">${m}分</a>`).join("")}</div>`;
+  if (!all.length) return `${seg}<div class="card sub">時計のプランの記録がまだありません。</div>`;
+  const kgNow = (plan: string, exercise: string, kg: number | null): string => {
+    const u = d.updates.find((x) => x.plan === plan && x.exercise === exercise);
+    if (u) return `<span class="up-t">${kgText(u.newKg)}</span>`;
+    return kg === null ? "" : kgText(kg);
+  };
+  const cards = picked
+    .map(
+      (c) =>
+        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><b>${escapeHtml(c.plan)}</b><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}</div>`,
+    )
+    .join("");
+  const others = all.filter((c) => !picked.includes(c)).slice(0, 4);
+  const rest = others.length ? `<h3>ほかのプラン</h3><div class="chips">${others.map((c) => `<span class="chip ${c.readiness >= READY_PERCENT ? "gray" : "hold"}">${escapeHtml(c.plan)} ${c.readiness >= READY_PERCENT ? `約${c.minutes}分` : `回復${c.readiness}%`}</span>`).join("")}</div>` : "";
+  const none = picked.length ? "" : `<div class="card sub">${pick.minutes}分に収まる、回復済みのプランがありません。${gym.yesterday || gym.tomorrow ? "休養の日にできます。" : "時間を長くするか、回復を優先する日にできます。"}</div>`;
+  const gymNote = pick.note ? `<div class="card warn"><b>${escapeHtml(pick.note)}</b>${pick.skippedForGym.length ? `<div class="sub">見送り：${pick.skippedForGym.map(escapeHtml).join("・")}</div>` : ""}</div>` : "";
+  return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、プランに入れる重量です。</div>`;
 }
 
-function tabHome(d: Data): string {
+function tabHome(d: Data, query: URLSearchParams): string {
   return `${weekStrip(d)}
 <h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
-<h2>今日のおすすめ</h2>${suggestToday(d)}
+<h2>今日のおすすめ</h2>${suggestToday(d, query)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>プランの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
 }
@@ -545,7 +570,7 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
     case "settings":
       return { title: "設定", body: tabSettings(), tab };
     default:
-      return { title: "ホーム", body: tabHome(d), tab: "home" };
+      return { title: "ホーム", body: tabHome(d, query), tab: "home" };
   }
 }
 
