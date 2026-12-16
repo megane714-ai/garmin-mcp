@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { appPage, handleHome, sessionCookie, sessionValid } from "./home";
+import { appPage, ensureBrief, handleHome, sessionCookie, sessionValid } from "./home";
 import { extractCondition, hasCondition, saveCondition } from "./recovery";
 import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
@@ -623,7 +623,16 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
   // the morning check: questions about the exercises and plan weights to update, in one message (once a day)
   try {
     const kv = env.OAUTH_KV as unknown as KvLike;
-    if (await digestDue(kv, now)) await notifyDigest(env, kv, now);
+    if (await digestDue(kv, now)) {
+      // today's word from the coach (once a day), kept for the app screen and the message below; a failed try is not repeated for 2 hours
+      const triedKey = `coach:brief-tried:${japanTime(now).date}`;
+      const tried = Number((await kv.get(triedKey)) ?? "0");
+      if (!tried || now.getTime() - tried > 2 * 3600 * 1000) {
+        const text = await ensureBrief(env, kv, now);
+        if (!text) await kv.put(triedKey, String(now.getTime()), { expirationTtl: 86400 });
+      }
+      await notifyDigest(env, kv, now);
+    }
   } catch {
     // a courtesy message: the job goes on
   }
