@@ -19,6 +19,7 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { levelName, pushPullBalance, strengthLevels, type GroupLevel, type PushPull } from "./strength-level";
 import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
 import { describeMissed, exerciseHistory, missedExercises, todayTarget } from "./history";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
@@ -110,6 +111,8 @@ export interface Data {
   homeReadings: HomeReading[];
   baseline: Baseline | null;
   /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
+  levels: GroupLevel[];
+  pushPull: PushPull;
   hidden: string[];
   /** Names of the workouts suggested for now (so the list of the others leaves them out). */
   suggestedNow: string[];
@@ -254,6 +257,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    levels: strengthLevels(split, bodyBaseline(body, homeReadings, today)?.weightKg ?? null, today),
+    pushPull: pushPullBalance(split, today),
     hidden,
     suggestedNow: [],
     focus,
@@ -390,6 +395,28 @@ function recoveryDonuts(d: Data): string {
     .join("")}</div><div class="sub" style="margin-top:8px">数字は回復度（％）の目安です。緑＝回復、黄＝回復中、赤＝疲労あり。</div>`;
 }
 
+function levelCard(d: Data): string {
+  if (!d.baseline) return `<div class="card sub">体重の記録が、まだありません。</div>`;
+  if (!d.levels.length) return `<div class="card sub">基準のある種目（ダンベルベンチプレス、ラットプルダウン、シーテッドロー、ショルダープレス、サイドレイズ、カール、レッグプレスなど）の、直近8週間の記録が、まだありません。</div>`;
+  const rows = d.levels
+    .map((g) => {
+      const ex = g.exercises
+        .map((e) => `<div class="sub">・${escapeHtml(e.exercise)}：推定1RM ${e.e1rmKg}kg（体重比${e.ratio}・${levelName(e.score)}）${e.targetE1rmKg !== null ? `<br>　最強の部位の水準に合わせるなら、1RM ${e.targetE1rmKg}kg相当（10回で約${e.targetTenRepKg}kg）` : ""}</div>`)
+        .join("");
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(g.group)}${g.behind ? ' <span class="chip hold">遅れ気味</span>' : g.gap === null ? ' <span class="chip up">最も強い</span>' : ""}</span><span class="sub">${levelName(g.score)}（${g.score}／5）</span></div><div class="bar"><i style="width:${Math.round((g.score / 5) * 100)}%"></i></div>${g.gap !== null ? `<div class="sub warn-t">最も強い部位より、${g.gap}段階低い</div>` : ""}${ex}</div>`;
+    })
+    .join("");
+  return `<div class="card">${rows}<div class="sub" style="margin-top:8px">体重${d.baseline.weightKg}kgに対する、推定1RMの比で、公開されている基準（Strength Level）と比べた目安です。基準のある種目だけを判定しています（三頭筋・腹など、基準のない部位は出ません）。基準どうしの換算に数％の誤差があり、マシンやケーブルは、機種で負荷が変わります。数字は絶対ではなく、部位の間の差を見るためのものです。</div></div>`;
+}
+
+function pushPullCard(d: Data): string {
+  const p = d.pushPull;
+  if (!p.weekly.some((w) => w.sets > 0)) return `<div class="card sub">直近4週間の記録が、まだありません。</div>`;
+  const max = Math.max(1, ...p.weekly.map((w) => w.sets));
+  const bars = p.weekly.map((w) => `<div class="row"><span class="name">${escapeHtml(w.group)}</span><span class="bar"><i style="width:${Math.round((w.sets / max) * 100)}%"></i></span><span class="num">週${w.sets}</span></div>`).join("");
+  return `<div class="card"><div>押す ${p.pushSets}セット／引く ${p.pullSets}セット（週平均、直近4週間）${p.ratio !== null ? `　引く÷押す ＝ <b>${p.ratio}</b>` : ""}</div>${bars}${p.notes.map((n) => `<div class="sub" style="margin-top:6px">${escapeHtml(n)}</div>`).join("")}<div class="sub" style="margin-top:6px">押す＝胸・肩・三頭筋、引く＝背中・二頭筋。引くほうが、押すのと同じか多いのが、肩や姿勢のために、よく使われる目安です。</div></div>`;
+}
+
 function balanceCard(d: Data): string {
   const rows = d.balance
     .map((r) => {
@@ -403,8 +430,10 @@ function balanceCard(d: Data): string {
 }
 
 function insightCards(d: Data): string {
-  const lag = d.balance.filter((r) => r.lagging).slice(0, 2);
-  const lagging = lag.length ? `<a class="card warn linkcard" href="/report/home?tab=analysis"><b>遅れ気味の部位：${lag.map((r) => escapeHtml(r.group)).join("・")}</b><span class="sub">${escapeHtml(lag[0]!.reasons[0] ?? "")}</span></a>` : "";
+  const lag: { group: string; reason: string }[] = d.balance.filter((r) => r.lagging).map((r) => ({ group: r.group, reason: r.reasons[0] ?? "" }));
+  for (const g of d.levels) if (g.behind && !lag.some((x) => x.group === g.group)) lag.push({ group: g.group, reason: `強さの水準が、最も強い部位より${g.gap}段階低い` });
+  const top2 = lag.slice(0, 2);
+  const lagging = top2.length ? `<a class="card warn linkcard" href="/report/home?tab=analysis"><b>遅れ気味の部位：${top2.map((r) => escapeHtml(r.group)).join("・")}</b><span class="sub">${escapeHtml(top2[0]!.reason)}</span></a>` : "";
   const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
   const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
   return lagging + rec + del;
@@ -669,7 +698,7 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
     exercise = `<div class="chips" style="margin-bottom:8px">${chips}</div><div class="card"><b>${escapeHtml(picked)}</b> <span class="${gain.startsWith("▲") ? "up-t" : "dn-t"}">${gain}</span><div class="sub">推定1RM（最も強い1セットから計算。重量と回数の両方の伸びが分かります）</div>${lineChart(pts.map((p) => ({ label: shortDate(p.date), value: p.e1 })), "kg")}${pts.length ? `<div class="sub">最新：${kgText(last!.e1)}${last!.kg ? `（${kgText(last.kg)}で実施）` : ""}</div>` : ""}</div>`;
   }
   return `${tabs}
-<h2>部位のバランス</h2>${balanceCard(d)}
+<h2>部位のバランス</h2><h3>強さの水準（体重比）</h3>${levelCard(d)}<h3>伸びと量</h3>${balanceCard(d)}<h3>押す・引くの釣り合い</h3>${pushPullCard(d)}
 <h2>総ボリューム（重量×回数）</h2><div class="card"><div class="sub">${range.key === "1w" ? "1日あたりの平均" : "1週あたりの平均"}</div><div class="bigno">${perUnit.toLocaleString("ja-JP")}<small>kg</small></div><div class="sub">${shortDate(from)}〜${shortDate(d.today)}・${trainedDays}日実施・合計${Math.round(total).toLocaleString("ja-JP")}kg</div>${barChart(bars, "（kg）")}</div>
 <h2>部位別のセット数</h2><div class="card">${groupRows}</div>
 <h2>種目の推移</h2>${exercise}
