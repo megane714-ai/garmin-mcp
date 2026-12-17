@@ -23,12 +23,16 @@ export interface Standard {
   match: RegExp;
   /** Multiplier for a variation (the incline press is lighter than the flat one). */
   factor?: number;
+  /** True for bodyweight exercises: `ratios` are reps (best set, no added weight), not a bodyweight ratio. */
+  reps?: boolean;
 }
 
 export const STANDARDS: Standard[] = [
   { key: "dbbench", group: "胸", label: "ダンベルベンチプレス", ratios: [0.2, 0.35, 0.5, 0.7, 0.9], perDumbbell: true, match: /^ダンベル・ベンチプレス$/ },
   { key: "dbbench-incline", group: "胸", label: "インクライン・ダンベルプレス", ratios: [0.2, 0.35, 0.5, 0.7, 0.9], perDumbbell: true, match: /インクライン.*ダンベル.*(ベンチ|プレス)|ダンベル.*インクライン.*(ベンチ|プレス)/, factor: 0.85 },
   { key: "dbfly", group: "胸", label: "ダンベルフライ", ratios: [0.08, 0.19, 0.3, 0.45, 0.63], perDumbbell: true, match: /ダンベル.?フライ/ },
+  { key: "pullup", group: "背中", label: "懸垂", ratios: [1, 6, 13, 24, 34], perDumbbell: false, reps: true, match: /^(?!.*アシスト).*(懸垂|プルアップ|チンニング|チンアップ)/ },
+  { key: "dips", group: "胸", label: "ディップス", ratios: [3, 10, 20, 31, 43], perDumbbell: false, reps: true, match: /^(?!.*ベンチ).*ディップ/ },
   { key: "lpd", group: "背中", label: "ラットプルダウン", ratios: [0.49, 0.75, 1.0, 1.32, 1.64], perDumbbell: false, match: /ラットプルダウン/ },
   { key: "row", group: "背中", label: "シーテッドロー", ratios: [0.48, 0.81, 1.11, 1.48, 1.85], perDumbbell: false, match: /シーテッド.*ロー(?!イング)|ケーブルロー/ },
   { key: "dbrow", group: "背中", label: "ダンベルロー", ratios: [0.2, 0.36, 0.55, 0.78, 1.02], perDumbbell: true, match: /ダンベル.*ロー(?!イング)/ },
@@ -61,6 +65,16 @@ export function ratioAt(score: number, ratios: Standard["ratios"]): number {
 export const levelName = (score: number): string => (score < 1 ? "初心者未満" : LEVEL_NAMES[Math.min(4, Math.round(score) - 1)]!);
 
 /** Best estimated 1RM from sets of 12 reps or fewer (long sets overstate it). */
+/** Most reps in one set without added weight (1 to 60). */
+function bestBodyweightReps(sets: { reps: number | null; weightKg: number | null }[]): number | null {
+  let best: number | null = null;
+  for (const s of sets) {
+    if (typeof s.reps !== "number" || s.reps < 1 || s.reps > 60 || (typeof s.weightKg === "number" && s.weightKg > 0)) continue;
+    if (best === null || s.reps > best) best = s.reps;
+  }
+  return best;
+}
+
 function e1rmShort(sets: { reps: number | null; weightKg: number | null }[]): number | null {
   let best: number | null = null;
   for (const s of sets) {
@@ -78,6 +92,8 @@ export interface ExerciseLevel {
   ratio: number;
   score: number;
   sessions: number;
+  /** "reps" = bodyweight exercise: e1rmKg holds the best number of reps, ratio the same, and the targets are reps. */
+  unit: "kg" | "reps";
   /** The 1RM that would match the strongest group's level, and the weight for 10 reps at that 1RM. */
   targetE1rmKg: number | null;
   targetTenRepKg: number | null;
@@ -104,7 +120,7 @@ export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, to
     for (const e of w.exercises) {
       const std = standardFor(e.exercise);
       if (!std) continue;
-      const v = e1rmShort(e.sets);
+      const v = std.reps ? bestBodyweightReps(e.sets) : e1rmShort(e.sets);
       if (v === null) continue;
       const cur = best.get(e.exercise) ?? { e1: 0, sessions: new Set<string>(), std };
       cur.e1 = Math.max(cur.e1, v);
@@ -114,10 +130,10 @@ export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, to
   }
   const byGroup = new Map<string, ExerciseLevel[]>();
   for (const [exercise, b] of best) {
-    const ratio = b.e1 / (b.std.factor ?? 1) / bodyKg;
+    const ratio = b.std.reps ? b.e1 : b.e1 / (b.std.factor ?? 1) / bodyKg;
     const score = levelScore(ratio, b.std.ratios);
     const list = byGroup.get(b.std.group) ?? [];
-    list.push({ exercise, label: b.std.label, e1rmKg: b.e1, ratio: Math.round(ratio * 100) / 100, score, sessions: b.sessions.size, targetE1rmKg: null, targetTenRepKg: null });
+    list.push({ exercise, label: b.std.label, e1rmKg: b.e1, ratio: Math.round(ratio * 100) / 100, score, sessions: b.sessions.size, unit: b.std.reps ? "reps" : "kg", targetE1rmKg: null, targetTenRepKg: null });
     byGroup.set(b.std.group, list);
   }
   const groups: GroupLevel[] = [...byGroup.entries()].map(([group, exercises]) => ({ group, score: Math.round((exercises.reduce((n, e) => n + e.score, 0) / exercises.length) * 100) / 100, exercises: exercises.sort((a, b) => b.sessions - a.sessions), gap: null, behind: false }));
@@ -129,6 +145,11 @@ export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, to
     for (const e of g.exercises) {
       const std = standardFor(e.exercise)!;
       if (g.gap !== null && e.score < top) {
+        if (std.reps) {
+          e.targetE1rmKg = Math.ceil(ratioAt(top, std.ratios));
+          e.targetTenRepKg = null;
+          continue;
+        }
         const target = ratioAt(top, std.ratios) * (std.factor ?? 1) * bodyKg;
         e.targetE1rmKg = Math.round(target * 10) / 10;
         e.targetTenRepKg = Math.round((target / (1 + 10 / 30)) * 10) / 10;
