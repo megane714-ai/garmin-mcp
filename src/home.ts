@@ -19,6 +19,8 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
+import { exerciseHistory, todayTarget } from "./history";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
@@ -108,6 +110,8 @@ export interface Data {
   homeReadings: HomeReading[];
   baseline: Baseline | null;
   /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
+  focus: string[];
+  balance: BalanceRow[];
   records: PersonalRecord[];
   deload: DeloadCheck;
   rest: RestRow[];
@@ -220,6 +224,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     loadHomeReadings(kv),
   ]);
   const withWarmups = applyAliases(raw, aliases);
+  const focus = await loadFocus(kv);
   const named = stripWarmups(withWarmups, settings);
   const warmupCounts: Record<string, number> = {};
   for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
@@ -245,6 +250,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    focus,
+    balance: evaluateBalance(split, targets, focus, today),
     records: detectRecords(split, today, 3),
     deload: deloadCheck(split, (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null), today),
     rest: restAnalysis(split, today),
@@ -377,10 +384,24 @@ function recoveryDonuts(d: Data): string {
     .join("")}</div><div class="sub" style="margin-top:8px">数字は回復度（％）の目安です。緑＝回復、黄＝回復中、赤＝疲労あり。</div>`;
 }
 
+function balanceCard(d: Data): string {
+  const rows = d.balance
+    .map((r) => {
+      const chips = `${r.focus ? ' <span class="chip up">強化中</span>' : ""}${r.lagging ? ' <span class="chip hold">遅れ気味</span>' : ""}`;
+      const trend = r.trendPercent === null ? "伸び：比べられる記録なし" : `伸び：${r.trendPercent >= 0 ? "+" : ""}${r.trendPercent}%（${r.trendExercises}種目の中央値）`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(r.group)}${chips}</span><span class="sub">週${r.weeklySets}／目標${r.targetSets}セット</span></div><div class="sub">${trend}</div>${r.reasons.map((x) => `<div class="sub warn-t">・${escapeHtml(x)}</div>`).join("")}</div>`;
+    })
+    .join("");
+  const form = `<details class="mini"><summary>強化したい部位を選ぶ（0〜${MAX_FOCUS}個）</summary><form method="post" action="/report/home"><input type="hidden" name="action" value="balance-focus"><div style="display:flex;flex-wrap:wrap;gap:12px;margin:8px 0">${EXPECTED_GROUPS.map((g) => `<label class="c"><input type="checkbox" name="focus" value="${escapeHtml(g)}"${d.focus.includes(g) ? " checked" : ""}> ${escapeHtml(g)}</label>`).join("")}</div><div class="sub">選んだ部位は、遅れの基準が厳しくなります。選ばなくても、すべての部位を調べます。</div><button style="margin-top:8px">保存</button></form></details>`;
+  return `<div class="card">${rows}<div class="sub" style="margin-top:8px">直近4週間の、週のセット数と、前の4週間との推定1RMの変化で比べています。種目ごとの重量は、機材が違うため、部位の間では比べません。</div>${form}</div>`;
+}
+
 function insightCards(d: Data): string {
+  const lag = d.balance.filter((r) => r.lagging).slice(0, 2);
+  const lagging = lag.length ? `<a class="card warn linkcard" href="/report/home?tab=analysis"><b>遅れ気味の部位：${lag.map((r) => escapeHtml(r.group)).join("・")}</b><span class="sub">${escapeHtml(lag[0]!.reasons[0] ?? "")}</span></a>` : "";
   const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
   const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
-  return rec + del;
+  return lagging + rec + del;
 }
 
 function restCard(d: Data): string {
@@ -611,6 +632,7 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
     exercise = `<div class="chips" style="margin-bottom:8px">${chips}</div><div class="card"><b>${escapeHtml(picked)}</b> <span class="${gain.startsWith("▲") ? "up-t" : "dn-t"}">${gain}</span><div class="sub">推定1RM（最も強い1セットから計算。重量と回数の両方の伸びが分かります）</div>${lineChart(pts.map((p) => ({ label: shortDate(p.date), value: p.e1 })), "kg")}${pts.length ? `<div class="sub">最新：${kgText(last!.e1)}${last!.kg ? `（${kgText(last.kg)}で実施）` : ""}</div>` : ""}</div>`;
   }
   return `${tabs}
+<h2>部位のバランス</h2>${balanceCard(d)}
 <h2>総ボリューム（重量×回数）</h2><div class="card"><div class="sub">${range.key === "1w" ? "1日あたりの平均" : "1週あたりの平均"}</div><div class="bigno">${perUnit.toLocaleString("ja-JP")}<small>kg</small></div><div class="sub">${shortDate(from)}〜${shortDate(d.today)}・${trainedDays}日実施・合計${Math.round(total).toLocaleString("ja-JP")}kg</div>${barChart(bars, "（kg）")}</div>
 <h2>部位別のセット数</h2><div class="card">${groupRows}</div>
 <h2>種目の推移</h2>${exercise}
@@ -637,6 +659,15 @@ function restText(sets: { restSec: number | null }[]): string {
   return `休憩 平均${Math.floor(avg / 60)}:${String(avg % 60).padStart(2, "0")}`;
 }
 
+/** "Last sessions and today's target" of one exercise (folded). */
+function historyBlock(sessions: StoredWorkout[], exercise: string, advice: ExerciseAdvice | undefined): string {
+  const hist = exerciseHistory(sessions, exercise, 3);
+  if (!hist.length) return "";
+  const target = todayTarget(hist[0], advice, advice?.repRange ?? defaultRepRange(exercise));
+  const lines = hist.map((s) => `<div class="sub">${shortDate(s.date)}　${escapeHtml(blocksText(s.sets))}${s.e1rm !== null ? `（推定1RM ${s.e1rm}kg）` : ""}</div>`).join("");
+  return `<details class="mini"><summary>前回の記録と今日の目標</summary>${target ? `<div><b>今日の目標：</b>${escapeHtml(target.text)}</div>${target.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}` : ""}${lines}</details>`;
+}
+
 /** One watch plan as a work sheet: what the last workout did, and the weight to type into the plan next. */
 function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boolean): string {
   const latest = sessions[0]!;
@@ -652,7 +683,7 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div><div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map(questionBlock).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map(questionBlock).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
@@ -838,7 +869,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
   const render = async (cookie?: string): Promise<Response> => {
     const data = await gather(kv, now, hooks);
     const { title, body, tab } = renderTab(data, url.searchParams);
-    return shell(title, tab, body, 200, cookie);
+    return shell(title, tab, body, 200, cookie, true, { plan: data.updates.length });
   };
 
   if (request.method === "POST" && (await sessionValid(request.headers.get("Cookie"), password, now))) {
@@ -868,6 +899,10 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       const done = await decideProposal(kv, String(form.get("id") ?? ""), String(form.get("decision") ?? "") === "yes", jstDate(now));
       if (String(form.get("from") ?? "") === "body") return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(done ?? "この提案は、すでに処理されています。")}`, "Cache-Control": "no-store" } });
       return back(done ?? "この提案は、すでに処理されています。");
+    }
+    if (action === "balance-focus") {
+      await saveFocus(kv, form.getAll("focus").map(String));
+      return new Response(null, { status: 303, headers: { Location: "/report/home?tab=analysis", "Cache-Control": "no-store" } });
     }
     if (action === "goal-review") {
       const data = await gather(kv, now, hooks);
