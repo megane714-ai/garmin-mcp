@@ -157,13 +157,7 @@ export function suggestGoals(opts: {
       goal: { title: `${partial && weekday !== 1 ? "今週の残り：" : ""}週${sessions}回の筋トレと、各部位の目標セットの達成`, details: `部位ごとの週のセット数：${targetLine}`, startDate: from, endDate: to, sessionsPerWeek: sessions },
     });
   }
-  if (!hasActive(goals.mid, start)) {
-    out.push({
-      level: "mid",
-      reason: "4週間、今のペースを守り、重量・回数を少しずつ上げる目標です。",
-      goal: { title: "4週間：週のペースを守り、重量・回数を更新する", details: `週${sessions}回、部位ごとの週のセット数（${targetLine}）をやりきる。回数が範囲の上限に届いた種目は、重量を上げる。`, startDate: start, endDate: shiftDate(start, 27), sessionsPerWeek: sessions },
-    });
-  }
+  // The middle goal is no longer suggested here: home.ts makes it from the long goal (a numeric checkpoint), see midgoal.ts.
   if (!hasActive(goals.long, start)) {
     const goal: Goal = { title: "6か月：筋肉量を増やし、体脂肪率を下げる", details: "筋トレを週のペースで続け、体重と体脂肪率の推移を見ながら、除脂肪体重（計算値）を増やす。", startDate: start, endDate: shiftDate(start, 181), sessionsPerWeek: sessions };
     let reason = "体組成のデータがないため、体重・体脂肪率の数値は入れていません。";
