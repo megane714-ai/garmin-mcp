@@ -113,6 +113,25 @@ export async function loadPlanAcks(kv: KvLike): Promise<PlanAcks> {
   }
 }
 
+const HIDDEN_KEY = "plan:hidden";
+
+/** Workouts the person hid (an old workout that is no longer on the watch): left out of the lists, the suggestions and the notices. */
+export async function loadHiddenWorkouts(kv: KvLike): Promise<string[]> {
+  try {
+    const parsed = JSON.parse((await kv.get(HIDDEN_KEY)) ?? "[]") as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function setWorkoutHidden(kv: KvLike, name: string, hidden: boolean): Promise<string[]> {
+  const list = (await loadHiddenWorkouts(kv)).filter((x) => x !== name);
+  if (hidden && name) list.push(name);
+  await kv.put(HIDDEN_KEY, JSON.stringify(list.slice(-40)));
+  return list;
+}
+
 export type AckMode = "done" | "mute" | "mute-plan" | "unmute" | "unmute-plan";
 
 /** Records the person's choice about a notice. For "done", value is the update's value (the notice comes back only if the suggested weight changes). */
@@ -137,6 +156,6 @@ export const planUpdateKey = (u: PlanUpdate): string => `${u.plan}|${u.exercise}
 export const planUpdateValue = (u: PlanUpdate): string => `${u.planKg}>${u.newKg}`;
 
 export function describePlanUpdate(u: PlanUpdate): string {
-  return `・${u.plan}／${u.exercise}：プラン ${kgText(u.planKg)} → ${kgText(u.newKg)}（${u.reason}）`;
+  return `・${u.plan}／${u.exercise}：ワークアウト ${kgText(u.planKg)} → ${kgText(u.newKg)}（${u.reason}）`;
 }
 // ---- END OF plan-updates.ts ----
