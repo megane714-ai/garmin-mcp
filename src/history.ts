@@ -64,6 +64,8 @@ export interface MissedExercise {
   lastDate: string | null;
   usualSets: number;
   doneSets: number;
+  /** True when it is part of the usual routine (done in at least 2 of the 3 sessions before); false = done only now and then. */
+  regular: boolean;
 }
 
 const validSets = (sets: SetEntry[]): number => sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
@@ -74,23 +76,26 @@ const validSets = (sets: SetEntry[]): number => sets.filter((s) => typeof s.reps
  */
 export function missedExercises(sessions: StoredWorkout[]): MissedExercise[] {
   const latest = sessions[0];
-  const before = sessions.slice(1, 4);
-  if (!latest || before.length < 2) return [];
+  if (!latest || sessions.length < 2) return [];
+  // Look back over 6 sessions so that an exercise done only now and then (leg raises once a month, say) is still found.
+  const before = sessions.slice(1, 7);
+  const recent3 = before.slice(0, 3);
   const names = new Set<string>();
   for (const w of before) for (const e of w.exercises) if (validSets(e.sets) > 0) names.add(e.exercise);
   const out: MissedExercise[] = [];
   for (const name of names) {
     const past = before.map((w) => ({ date: w.date, sets: validSets(w.exercises.find((e) => e.exercise === name)?.sets ?? []) })).filter((p) => p.sets > 0);
-    if (past.length < 2) continue;
+    if (!past.length) continue;
+    const regular = recent3.filter((w) => validSets(w.exercises.find((e) => e.exercise === name)?.sets ?? []) > 0).length >= 2;
     const usual = Math.round([...past].map((p) => p.sets).sort((a, b) => a - b)[Math.floor(past.length / 2)]!);
     const done = validSets(latest.exercises.find((e) => e.exercise === name)?.sets ?? []);
-    if (done === 0) out.push({ exercise: name, kind: "none", lastDate: past[0]!.date, usualSets: usual, doneSets: 0 });
-    else if (done < usual) out.push({ exercise: name, kind: "fewer", lastDate: latest.date, usualSets: usual, doneSets: done });
+    if (done === 0) out.push({ exercise: name, kind: "none", lastDate: past[0]!.date, usualSets: usual, doneSets: 0, regular });
+    else if (regular && done < usual) out.push({ exercise: name, kind: "fewer", lastDate: latest.date, usualSets: usual, doneSets: done, regular });
   }
-  return out;
+  return out.sort((x, y) => Number(y.regular) - Number(x.regular));
 }
 
 export function describeMissed(m: MissedExercise): string {
-  return m.kind === "none" ? `${m.exercise}：前回は未実施（最後に実施：${m.lastDate?.slice(5).replace("-", "/")}）` : `${m.exercise}：前回は${m.doneSets}セット（いつもは${m.usualSets}セット）`;
+  return m.kind === "none" ? `${m.exercise}：${m.regular ? "前回は未実施" : "ときどき実施"}（最後に実施：${m.lastDate?.slice(5).replace("-", "/")}）` : `${m.exercise}：前回は${m.doneSets}セット（いつもは${m.usualSets}セット）`;
 }
 // ---- END OF history.ts ----
