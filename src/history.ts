@@ -57,4 +57,40 @@ export function todayTarget(last: HistorySession | undefined, advice: ExerciseAd
   const same = reps.every((r, i) => r === w.reps[i]);
   return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg で、${reps.join("・")}回（前回より、各セット＋1回）`, warning };
 }
+export interface MissedExercise {
+  exercise: string;
+  /** "none" = not done at all; "fewer" = done with fewer sets than usual. */
+  kind: "none" | "fewer";
+  lastDate: string | null;
+  usualSets: number;
+  doneSets: number;
+}
+
+const validSets = (sets: SetEntry[]): number => sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
+
+/**
+ * Exercises of one workout that the latest session left out (done in at least 2 of the 3 sessions before it) or did with fewer sets than usual.
+ * `sessions` is newest first. The watch only records what was done, so a skipped exercise is simply missing from the record; it is found this way.
+ */
+export function missedExercises(sessions: StoredWorkout[]): MissedExercise[] {
+  const latest = sessions[0];
+  const before = sessions.slice(1, 4);
+  if (!latest || before.length < 2) return [];
+  const names = new Set<string>();
+  for (const w of before) for (const e of w.exercises) if (validSets(e.sets) > 0) names.add(e.exercise);
+  const out: MissedExercise[] = [];
+  for (const name of names) {
+    const past = before.map((w) => ({ date: w.date, sets: validSets(w.exercises.find((e) => e.exercise === name)?.sets ?? []) })).filter((p) => p.sets > 0);
+    if (past.length < 2) continue;
+    const usual = Math.round([...past].map((p) => p.sets).sort((a, b) => a - b)[Math.floor(past.length / 2)]!);
+    const done = validSets(latest.exercises.find((e) => e.exercise === name)?.sets ?? []);
+    if (done === 0) out.push({ exercise: name, kind: "none", lastDate: past[0]!.date, usualSets: usual, doneSets: 0 });
+    else if (done < usual) out.push({ exercise: name, kind: "fewer", lastDate: latest.date, usualSets: usual, doneSets: done });
+  }
+  return out;
+}
+
+export function describeMissed(m: MissedExercise): string {
+  return m.kind === "none" ? `${m.exercise}：前回は未実施（最後に実施：${m.lastDate?.slice(5).replace("-", "/")}）` : `${m.exercise}：前回は${m.doneSets}セット（いつもは${m.usualSets}セット）`;
+}
 // ---- END OF history.ts ----
