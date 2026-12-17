@@ -64,7 +64,7 @@ details[open] summary{border-bottom-left-radius:0;border-bottom-right-radius:0}
 .list a{display:flex;flex-direction:column;gap:2px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-top:none;color:var(--ink);text-decoration:none}.list a:first-child{border-top:1px solid var(--line);border-radius:16px 16px 0 0}.list a:last-child{border-radius:0 0 16px 16px}.list a:only-child{border-radius:16px}
 .seg{display:flex;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:3px;margin:8px 0}.seg a{flex:1;text-align:center;padding:8px 0;border-radius:9px;color:var(--sub);text-decoration:none;font-size:14px;font-weight:600}.seg a.on{background:var(--bar);color:var(--ink)}
 .strip{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:8px 0}.sd{display:flex;flex-direction:column;align-items:center;gap:2px;text-decoration:none;color:var(--sub);font-size:12px;padding:6px 0;border-radius:12px}.sd b{font-size:15px;color:var(--ink);width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center}.sd.today b{background:var(--accent);color:#fff}.sd i{width:6px;height:6px;border-radius:50%;background:transparent}.sd.on i{background:var(--ok)}.donuts{display:grid;grid-template-columns:repeat(4,1fr);gap:12px 6px}.dn{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:12px;color:var(--sub)}.dn svg{width:62px;height:62px}.dn b{font-size:13px;color:var(--ink)}
-.back{display:inline-block;color:var(--accent);text-decoration:none;margin:6px 0}
+.back{display:inline-block;color:var(--accent);text-decoration:none;margin:6px 0}#ld{position:fixed;top:0;left:0;right:0;height:3px;z-index:99;overflow:hidden;opacity:0;pointer-events:none;transition:opacity .15s}.busy #ld{opacity:1}#ld i{display:block;height:100%;width:40%;background:var(--accent);border-radius:2px;animation:ldmove 1s ease-in-out infinite}@keyframes ldmove{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}.busy main{opacity:.6;transition:opacity .2s}button:disabled{opacity:.7}
 table.cmp{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;font-size:13px}table.cmp th,table.cmp td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left}table.cmp th{color:var(--sub);font-weight:600}
 nav.tabs{position:fixed;left:0;right:0;bottom:0;background:rgba(14,19,30,.94);backdrop-filter:blur(12px);border-top:1px solid var(--line);display:flex;justify-content:space-around;padding:6px 6px calc(6px + env(safe-area-inset-bottom))}
 nav.tabs a{flex:1;display:flex;flex-direction:column;align-items:center;gap:1px;color:var(--sub);text-decoration:none;font-size:11px;padding:4px 0;border-radius:12px}nav.tabs a svg{width:24px;height:24px}nav.tabs a.on{color:var(--accent)}
@@ -91,8 +91,15 @@ const TABS: { key: string; label: string }[] = [
   { key: "body", label: "ボディ" },
 ];
 
+/**
+ * Shows that something is happening: a bar at the top and a dimmed page while a link or a form is loading, and the pressed button is disabled
+ * ("実行中…"), which also stops a double press. It is the only script; the page policy allows exactly this text (by its hash).
+ */
+export const LOADING_SCRIPT = `(function(){var d=document.documentElement;function busy(){d.classList.add('busy')}document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a||e.defaultPrevented||e.metaKey||e.ctrlKey||e.shiftKey||a.target==='_blank')return;var h=a.getAttribute('href')||'';if(h.charAt(0)==='#'||h.indexOf('mailto:')===0||h.indexOf('tel:')===0)return;busy()},true);document.addEventListener('submit',function(e){var f=e.target;busy();setTimeout(function(){var b=f.querySelectorAll('button');for(var i=0;i<b.length;i++)b[i].disabled=true;var s=e.submitter||b[0];if(s)s.textContent='実行中…'},0)},true);window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()})})();`;
+export const LOADING_SCRIPT_HASH = "sha256-hPFApsyv9FC7HwUXMAx9603X3eaVW/F/L0tTuUd9fkc=";
+
 const HEAD = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>健康管理</title>
-<link rel="manifest" href="/report/home.webmanifest"><link rel="apple-touch-icon" href="/report/home-icon.png"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="健康管理"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="theme-color" content="#0b0f17"><style>${CSS}</style></head><body><main>`;
+<link rel="manifest" href="/report/home.webmanifest"><link rel="apple-touch-icon" href="/report/home-icon.png"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="健康管理"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="theme-color" content="#0b0f17"><style>${CSS}</style></head><body><div id="ld"><i></i></div><main>`;
 
 export function shell(title: string, active: string, body: string, status = 200, cookie?: string, withNav = true): Response {
   const nav = withNav
@@ -104,10 +111,10 @@ export function shell(title: string, active: string, body: string, status = 200,
     "Cache-Control": "no-store",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src '${LOADING_SCRIPT_HASH}'; img-src 'self' data:; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   };
   if (cookie) headers["Set-Cookie"] = cookie;
-  return new Response(`${HEAD}${header}${body}</main>${nav}</body></html>`, { status, headers });
+  return new Response(`${HEAD}${header}${body}</main>${nav}<script>${LOADING_SCRIPT}</script></body></html>`, { status, headers });
 }
 
 /** The same app frame for the older pages (settings, goals, ...): dark theme, header and bottom tabs. */
