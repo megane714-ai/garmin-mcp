@@ -19,6 +19,8 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
+import { weeklySessions } from "./auto-suggest";
 import { levelName, pushPullBalance, strengthLevels, type GroupLevel, type PushPull } from "./strength-level";
 import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
 import { describeMissed, exerciseHistory, missedExercises, todayTarget, type MissedExercise } from "./history";
@@ -43,6 +45,7 @@ import {
   loadAliases,
   loadExerciseSettings,
   loadGoals,
+  saveGoals,
   loadGroupOverrides,
   loadGroupPlacement,
   loadGroupTargets,
@@ -112,6 +115,8 @@ export interface Data {
   baseline: Baseline | null;
   /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
   levels: GroupLevel[];
+  mid: { state: MidState | null; progress: MidProgress | null };
+  longPace: LongPace | null;
   pushPull: PushPull;
   hidden: string[];
   /** Names of the workouts suggested for now (so the list of the others leaves them out). */
@@ -257,6 +262,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    mid: { state: null, progress: null },
+    longPace: null,
     levels: strengthLevels(split, bodyBaseline(body, homeReadings, today)?.weightKg ?? null, today),
     pushPull: pushPullBalance(split, today),
     hidden,
@@ -278,6 +285,31 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
+  // the middle goal: a checkpoint on the way to the long goal, made in code when there is none (or only the old text-only one), and judged on the real numbers
+  try {
+    const long = goals.long;
+    if (result.baseline && long && typeof long.targetWeightKg === "number" && typeof long.targetBodyFatPercent === "number") {
+      let state = await loadMidState(kv);
+      const mid = result.goals.mid;
+      const numeric = !!mid && typeof mid.targetWeightKg === "number";
+      const current = !!mid && mid.endDate >= today && (!!state && state.key === midKey(mid) ? true : numeric);
+      if (!current) {
+        const made = deriveMid(result.baseline, long, result.levels, today, weeklySessions(split, today), 12);
+        if (made) {
+          await saveGoals(kv, { ...result.goals, mid: made.goal });
+          await saveMidState(kv, made.state);
+          result.goals = { ...result.goals, mid: made.goal };
+          state = made.state;
+        }
+      }
+      result.mid.state = state && result.goals.mid && state.key === midKey(result.goals.mid) ? state : null;
+      if (result.mid.state) result.mid.progress = midProgress(result.mid.state, result.baseline, result.levels, today, weeklySessions(split, today));
+      const start = await longStartFor(kv, long, result.baseline, today);
+      result.longPace = longPace(start, result.baseline, long, today);
+    }
+  } catch {
+    // the goal cards are shown without the progress
+  }
   // a new high-accuracy measurement: look at the goals again, once
   try {
     const review = await loadReview(kv);
@@ -401,7 +433,7 @@ function levelCard(d: Data): string {
   const rows = d.levels
     .map((g) => {
       const ex = g.exercises
-        .map((e) => `<div class="sub">・${escapeHtml(e.exercise)}：推定1RM ${e.e1rmKg}kg（体重比${e.ratio}・${levelName(e.score)}）${e.targetE1rmKg !== null ? `<br>　最強の部位の水準に合わせるなら、1RM ${e.targetE1rmKg}kg相当（10回で約${e.targetTenRepKg}kg）` : ""}</div>`)
+        .map((e) => e.unit === "reps" ? `<div class="sub">・${escapeHtml(e.exercise)}：最高${e.e1rmKg}回（体重のみ・${levelName(e.score)}）${e.targetE1rmKg !== null ? `<br>　最強の部位の水準に合わせるなら、${e.targetE1rmKg}回` : ""}</div>` : `<div class="sub">・${escapeHtml(e.exercise)}：推定1RM ${e.e1rmKg}kg（体重比${e.ratio}・${levelName(e.score)}）${e.targetE1rmKg !== null ? `<br>　最強の部位の水準に合わせるなら、1RM ${e.targetE1rmKg}kg相当（10回で約${e.targetTenRepKg}kg）` : ""}</div>`)
         .join("");
       return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(g.group)}${g.behind ? ' <span class="chip hold">遅れ気味</span>' : g.gap === null ? ' <span class="chip up">最も強い</span>' : ""}</span><span class="sub">${levelName(g.score)}（${g.score}／5）</span></div><div class="bar"><i style="width:${Math.round((g.score / 5) * 100)}%"></i></div>${g.gap !== null ? `<div class="sub warn-t">最も強い部位より、${g.gap}段階低い</div>` : ""}${ex}</div>`;
     })
@@ -579,7 +611,8 @@ function questionBlock(q: Question, back = "plan"): string {
 function questionCards(d: Data): string {
   if (!d.questions.length) return "";
   const cards = d.questions.slice(0, 6).map((q) => questionBlock(q, "home")).join("");
-  return `<h2>確認（${d.questions.length}件）</h2>${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
+  const bulk = d.questions.filter((q) => q.kind === "rp" || q.kind === "wu").length >= 3 ? `<div class="card"><b>まとめて答える</b><div class="sub">レストポーズは「使っていない」、ウォームアップは「はい（本数は自動で見分ける）」で、一度に答えます。違う種目は、あとで種目の設定から直せます。</div>${postForm({ action: "answer-all" }, "まとめて答える")}</div>` : "";
+  return `<h2>確認（${d.questions.length}件）</h2>${bulk}${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
 }
 
 const postForm = (fields: Record<string, string>, label: string, cls = ""): string =>
@@ -863,15 +896,23 @@ export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<strin
 
 const GOAL_KINDS = ["phase", "long_goal", "mid_goal"];
 
+const STATUS_CHIP: Record<string, string> = { early: "gray", ok: "up", watch: "hold", behind: "hold" };
+
 function goalsNow(d: Data): string {
-  const rows = (["long", "mid", "short"] as const)
-    .map((k) => {
-      const g = d.goals[k];
-      const label = k === "short" ? "短期" : k === "mid" ? "中期" : "長期";
-      if (!g) return k === "mid" ? `<div style="margin:6px 0"><span class="chip gray">${label}</span> <span class="sub">未設定（下のボタンで、コーチが案を作ります）</span></div>` : "";
-      return `<div style="margin:6px 0"><span class="chip gray">${label}</span> <b>${escapeHtml(g.title)}</b><div class="sub">${shortDate(g.startDate)}〜${shortDate(g.endDate)}${g.targetWeightKg ? `・目標体重 ${g.targetWeightKg}kg` : ""}</div></div>`;
-    })
-    .join("");
+  const row = (k: "long" | "mid" | "short"): string => {
+    const g = d.goals[k];
+    const label = k === "short" ? "短期" : k === "mid" ? "中期" : "長期";
+    if (!g) return k === "mid" ? `<div style="margin:6px 0"><span class="chip gray">${label}</span> <span class="sub">未設定（長期目標に体重と体脂肪率を入れると、自動で作ります）</span></div>` : "";
+    const meta = `<div class="sub">${shortDate(g.startDate)}〜${shortDate(g.endDate)}${g.targetWeightKg ? `・目標体重 ${g.targetWeightKg}kg` : ""}</div>`;
+    let extra = "";
+    if (k === "mid" && d.mid.progress) {
+      const p = d.mid.progress;
+      extra = `<div style="margin-top:4px"><span class="chip ${STATUS_CHIP[p.status]}">${STATUS_LABEL[p.status]}</span> <span class="sub">${p.weeksElapsed}週目／${p.weeksTotal}週</span></div>${p.lines.map((l) => `<div class="sub" style="margin-top:3px">${escapeHtml(l)}</div>`).join("")}`;
+    } else if (k === "mid" && g.details) extra = g.details.split("\n").map((l) => `<div class="sub" style="margin-top:3px">${escapeHtml(l)}</div>`).join("");
+    if (k === "long" && d.longPace) extra = `<div style="margin-top:4px"><span class="chip ${STATUS_CHIP[d.longPace.status]}">${STATUS_LABEL[d.longPace.status]}</span></div>${d.longPace.lines.map((l) => `<div class="sub" style="margin-top:3px">${escapeHtml(l)}</div>`).join("")}`;
+    return `<div style="margin:8px 0"><span class="chip gray">${label}</span> <b>${escapeHtml(g.title)}</b>${meta}${extra}</div>`;
+  };
+  const rows = (["long", "mid", "short"] as const).map(row).join("");
   return `<div class="card">${rows || '<div class="sub">目標が未設定です。</div>'}<div class="sub" style="margin-top:6px"><a href="/report/goals" style="color:inherit;text-decoration:underline">目標を直接変える</a></div></div>`;
 }
 
@@ -879,11 +920,10 @@ function goalReviewCard(d: Data, msg = ""): string {
   const pending = d.coach.pending.filter((p) => GOAL_KINDS.includes(p.kind));
   const phase = d.phase ? `<div><span class="chip gray">時期</span> <b>${PHASE_LABEL[d.phase.phase]}</b><div class="sub">${escapeHtml(PHASE_HINT[d.phase.phase])}</div></div>` : `<div class="sub">時期は、まだ決まっていません（下の「いま見直す」で、コーチが提案します）。</div>`;
   const verdict = d.assessment ? { realistic: "現実的", challenging: "挑戦的", unrealistic: "厳しい" }[d.assessment.verdict] : null;
-  const lines = d.assessment ? `<div style="margin-top:8px"><b>長期目標の判定：${verdict}</b>${d.assessment.lines.map((l) => `<div class="sub" style="margin-top:4px">${escapeHtml(l)}</div>`).join("")}</div>` : `<div class="sub" style="margin-top:8px">長期目標に体重と体脂肪率があり、体の記録があると、ここに数値の判定が出ます。</div>`;
+  const lines = d.assessment ? `<div style="margin-top:8px"><b>目標の妥当性（体がこのペースで届くか）：${verdict}</b>${d.assessment.lines.map((l) => `<div class="sub" style="margin-top:4px">${escapeHtml(l)}</div>`).join("")}</div>` : `<div class="sub" style="margin-top:8px">長期目標に体重と体脂肪率があり、体の記録があると、ここに数値の判定が出ます。</div>`;
   const cards = pending.map((p) => `<div class="card warn"><b>${escapeHtml(describeProposal(p))}</b><div class="sub">${escapeHtml(p.reason)}</div><div style="display:flex;gap:8px">${postForm({ action: "coach-decide", id: p.id, decision: "yes", from: "body" }, "承認して反映")}${postForm({ action: "coach-decide", id: p.id, decision: "no", from: "body" }, "見送る", "ghost")}</div></div>`).join("");
-  const focusNow = d.focus.length ? d.focus.join("・") : "指定なし";
-  const form = `<div class="card" style="margin-top:8px"><b>中期目標を、コーチに作ってもらう</b><div class="sub">いまの体・時期・強化する部位（${escapeHtml(focusNow)}）から、12週間・週4回で案を作ります。強化する部位は、分析タブの「部位のバランス」で変えられます。</div><div style="margin-top:8px">${postForm({ action: "goal-consult", weeks: "12", sessions: "4" }, "案を作ってもらう")}</div>
-<details style="margin-top:8px"><summary class="sub">期間・回数・要望を変えて作る</summary><form method="post" action="/report/home" style="margin-top:8px"><input type="hidden" name="action" value="goal-consult">
+    const form = `<div class="card" style="margin-top:8px"><b>中期目標</b><div class="sub">長期目標への通過点（12週間）を、いまの体から自動で作ります。終わると、次の12週間を自動で作ります。ボタンは、今日から作り直したいときだけ使います。</div><div style="margin-top:8px">${postForm({ action: "mid-rebuild" }, "今日から12週間で、作り直す")}</div>
+<details style="margin-top:8px"><summary class="sub">コーチ（AI）に、要望つきで相談する</summary><form method="post" action="/report/home" style="margin-top:8px"><input type="hidden" name="action" value="goal-consult">
 <div class="sub">期間</div><select name="weeks"><option value="8">8週間</option><option value="10">10週間</option><option value="12" selected>12週間</option></select>
 <div class="sub" style="margin-top:6px">週のトレーニング回数</div><select name="sessions">${[3, 4, 5, 6].map((n) => `<option value="${n}"${n === 4 ? " selected" : ""}>週${n}回</option>`).join("")}</select>
 <div class="sub" style="margin-top:6px">ほかの要望（なくても構いません）</div><input name="note" maxlength="150" placeholder="例：肩の丸みを出したい">
@@ -1004,6 +1044,14 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       await applyAnswer(kv, jstDate(now), String(form.get("ex") ?? ""), String(form.get("kind") ?? ""), String(form.get("value") ?? ""));
       return new Response(null, { status: 303, headers: { Location: String(form.get("back") ?? "") === "plan" ? "/report/home?tab=plan" : "/report/home?tab=home", "Cache-Control": "no-store" } });
     }
+    if (String(form.get("action") ?? "") === "answer-all") {
+      const today = jstDate(now);
+      for (const q of await pendingQuestions(kv, today)) {
+        if (q.kind === "rp") await applyAnswer(kv, today, q.exercise, "rp", "0");
+        else if (q.kind === "wu") await applyAnswer(kv, today, q.exercise, "wu", "1");
+      }
+      return new Response(null, { status: 303, headers: { Location: "/report/home?tab=home", "Cache-Control": "no-store" } });
+    }
     const action = String(form.get("action") ?? "");
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
     if (action === "plan-ack") {
@@ -1037,6 +1085,17 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (action === "goal-review") {
       const data = await gather(kv, now, hooks);
       const text = await reviewGoals(kv, data, now);
+      return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(text)}#goals`, "Cache-Control": "no-store" } });
+    }
+    if (action === "mid-rebuild") {
+      const data = await gather(kv, now, hooks);
+      const made = deriveMid(data.baseline, data.goals.long, data.levels, data.today, weeklySessions(data.split, data.today), 12);
+      let text = "中期目標を作れませんでした。長期目標に体重と体脂肪率を入れ、体の記録があるか確認してください。";
+      if (made) {
+        await saveGoals(kv, { ...data.goals, mid: made.goal });
+        await saveMidState(kv, made.state);
+        text = "今日から12週間の中期目標を作りました。";
+      }
       return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(text)}#goals`, "Cache-Control": "no-store" } });
     }
     if (action === "goal-consult") {
