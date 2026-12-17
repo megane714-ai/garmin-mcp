@@ -289,12 +289,14 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   try {
     const long = goals.long;
     if (result.baseline && long && typeof long.targetWeightKg === "number" && typeof long.targetBodyFatPercent === "number") {
+      const start = await longStartFor(kv, long, result.baseline, today);
+      result.longPace = longPace(start, result.baseline, long, today);
       let state = await loadMidState(kv);
       const mid = result.goals.mid;
       const numeric = !!mid && typeof mid.targetWeightKg === "number";
       const current = !!mid && mid.endDate >= today && (!!state && state.key === midKey(mid) ? true : numeric);
       if (!current) {
-        const made = deriveMid(result.baseline, long, result.levels, today, weeklySessions(split, today), 12);
+        const made = deriveMid(result.baseline, long, result.levels, today, weeklySessions(split, today), 12, result.longPace?.actualFatPerWeekKg ?? null);
         if (made) {
           await saveGoals(kv, { ...result.goals, mid: made.goal });
           await saveMidState(kv, made.state);
@@ -304,8 +306,6 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
       }
       result.mid.state = state && result.goals.mid && state.key === midKey(result.goals.mid) ? state : null;
       if (result.mid.state) result.mid.progress = midProgress(result.mid.state, result.baseline, result.levels, today, weeklySessions(split, today));
-      const start = await longStartFor(kv, long, result.baseline, today);
-      result.longPace = longPace(start, result.baseline, long, today);
     }
   } catch {
     // the goal cards are shown without the progress
@@ -872,7 +872,7 @@ function nowCard(d: Data): string {
 }
 
 /** Checks the long goal against the body now (code, no AI) and puts what should change in front of the person as proposals. */
-const goalKeyOf = (d: Data): string => `${d.goals.long?.targetWeightKg ?? ""}|${d.goals.long?.targetBodyFatPercent ?? ""}|${d.goals.long?.endDate ?? ""}`;
+const goalKeyOf = (d: Data): string => `${d.goals.long?.targetWeightKg ?? ""}|${d.goals.long?.targetBodyFatPercent ?? ""}|${d.goals.long?.endDate ?? ""}${d.longPace?.status === "behind" ? "|behind" : ""}`;
 
 export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<string> {
   const proposals: Proposal[] = [];
@@ -883,6 +883,10 @@ export async function reviewGoals(kv: KvLike, d: Data, now: Date): Promise<strin
     proposals.push({ id: id(0), kind: "long_goal", kg: a.leanKeeping.weightKg, bodyFat: a.leanKeeping.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの除脂肪量（${a.now.leanKg}kg）を減らさずに、体脂肪率${a.leanKeeping.bodyFatPercent}%にする目標です。`, status: "pending", createdAt: at });
   } else if (a && a.verdict !== "realistic" && a.alternative && d.goals.long) {
     proposals.push({ id: id(0), kind: "long_goal", kg: a.alternative.weightKg, bodyFat: a.alternative.bodyFatPercent, endDate: d.goals.long.endDate, reason: `いまの体（体重${a.now.weightKg}kg・体脂肪率${a.now.bodyFatPercent}%）から、同じ日付で、無理なく届く目安です。`, status: "pending", createdAt: at });
+  }
+  const lp = d.longPace;
+  if (lp && lp.status === "behind" && lp.proposedEnd && d.goals.long && lp.proposedEnd > d.goals.long.endDate && !proposals.some((p) => p.kind === "long_goal") && typeof d.goals.long.targetWeightKg === "number" && typeof d.goals.long.targetBodyFatPercent === "number") {
+    proposals.push({ id: id(2), kind: "long_goal", kg: d.goals.long.targetWeightKg, bodyFat: d.goals.long.targetBodyFatPercent, endDate: lp.proposedEnd, reason: `実際の脂肪の減り方（週${lp.actualFatPerWeekKg}kg）だと、いまの期限には届きません。同じ目標で、期限を届く日に延ばします。`, status: "pending", createdAt: at });
   }
   await dismissPending(kv, ["phase", "long_goal"]);
   const s = suggestPhase(d.baseline, d.goals.long?.targetBodyFatPercent);
@@ -1089,7 +1093,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     }
     if (action === "mid-rebuild") {
       const data = await gather(kv, now, hooks);
-      const made = deriveMid(data.baseline, data.goals.long, data.levels, data.today, weeklySessions(data.split, data.today), 12);
+      const made = deriveMid(data.baseline, data.goals.long, data.levels, data.today, weeklySessions(data.split, data.today), 12, data.longPace?.actualFatPerWeekKg ?? null);
       let text = "中期目標を作れませんでした。長期目標に体重と体脂肪率を入れ、体の記録があるか確認してください。";
       if (made) {
         await saveGoals(kv, { ...data.goals, mid: made.goal });
