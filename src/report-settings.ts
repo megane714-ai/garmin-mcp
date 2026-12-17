@@ -257,7 +257,7 @@ ${days}`;
 function digestSection(schedule: DigestSchedule): string {
   const hours = Array.from({ length: 24 }, (_, h) => `<option value="${h}"${h === schedule.hour ? " selected" : ""}>${h}時</option>`).join("");
   const minutes = Array.from({ length: 12 }, (_, i) => i * 5).map((m) => `<option value="${m}"${m === schedule.minute ? " selected" : ""}>${String(m).padStart(2, "0")}分</option>`).join("");
-  return `<h2>朝の確認（種目の確認・プランの更新）</h2>
+  return `<h2>朝の確認（種目の確認・ワークアウトの更新）</h2>
 <p>現在の設定：<strong>${schedule.enabled ? `毎朝 ${schedule.hour}:${String(schedule.minute).padStart(2, "0")}` : "停止中"}</strong>。確認したいことがある日だけ、Telegramに1通届きます。答えは、ホームのボタンで行います。</p>
 <label class="c"><input type="checkbox" name="g_enabled" value="1"${schedule.enabled ? " checked" : ""}><span>有効にする</span></label>
 <label>送る時刻（日本時間）<select name="g_hour">${hours}</select></label>
