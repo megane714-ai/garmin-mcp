@@ -70,13 +70,21 @@ export interface DerivedMid {
 /**
  * The 12-week checkpoint on the straight line from the body now to the long goal. Null when the long goal has no weight and body fat, or there is no body record.
  */
-export function deriveMid(baseline: Baseline | null, long: Goal | null | undefined, levels: GroupLevel[], today: string, sessionsPerWeek: number, weeks = 12): DerivedMid | null {
+export function deriveMid(baseline: Baseline | null, long: Goal | null | undefined, levels: GroupLevel[], today: string, sessionsPerWeek: number, weeks = 12, actualFatPerWeekKg: number | null = null): DerivedMid | null {
   const a: Assessment | null = assessBodyGoal(baseline, long, today);
   if (!a || !long) return null;
   const totalWeeks = Math.max(1, weeksBetween(today, long.endDate));
-  const frac = Math.min(1, weeks / totalWeeks);
-  const fat = a.now.fatKg + (a.goal.fatKg - a.now.fatKg) * frac;
-  const lean = a.now.leanKg + Math.max(0, a.goal.leanKg - a.now.leanKg) * frac;
+    // The straight line to the long goal, but never faster than a comfortable pace (0.5% of body weight a week), and when the real pace so far has been
+  // well below the line, only about 1.3 times the real pace: a checkpoint that cannot be reached is no use.
+  const pathPerWeek = Math.max(0, (a.now.fatKg - a.goal.fatKg) / totalWeeks);
+  let perWeek = Math.min(pathPerWeek, a.now.weightKg * 0.005);
+  let slowed = perWeek < pathPerWeek - 0.005;
+  if (actualFatPerWeekKg !== null && actualFatPerWeekKg < perWeek * 0.8) {
+    perWeek = Math.min(perWeek, Math.max(actualFatPerWeekKg * 1.3, 0.15));
+    slowed = true;
+  }
+  const fat = Math.max(a.goal.fatKg, a.now.fatKg - perWeek * weeks);
+  const lean = a.now.leanKg + Math.max(0, a.goal.leanKg - a.now.leanKg) * Math.min(1, weeks / totalWeeks);
   const start = pointOf(a.now.weightKg, a.now.fatKg);
   const checkpoint = pointOf(fat + lean, fat);
   const endDate = addDays(today, weeks * 7 - 1);
@@ -88,7 +96,7 @@ export function deriveMid(baseline: Baseline | null, long: Goal | null | undefin
   const fatPerWeek = round2(Math.max(0, (start.fatKg - checkpoint.fatKg) / weeks));
 
   const lines = [
-    `体：体重${checkpoint.weightKg}kg・体脂肪率${checkpoint.bodyFatPercent}%（いまは${start.weightKg}kg・${start.bodyFatPercent}%。脂肪を週${fatPerWeek}kgずつ減らすペース）`,
+    `体：体重${checkpoint.weightKg}kg・体脂肪率${checkpoint.bodyFatPercent}%（いまは${start.weightKg}kg・${start.bodyFatPercent}%。脂肪を週${fatPerWeek}kgずつ減らすペース${slowed ? "。長期目標の直線より緩やかな、届く範囲の目標です" : ""}）`,
     weak ? `強さ：${weak.group}の水準を、${weak.score}から${weakTarget}へ（5段階。最も強い部位との差を縮める）` : null,
     `習慣：週${sessions}回のトレーニング`,
   ].filter((l): l is string => l !== null);
@@ -214,6 +222,10 @@ export async function longStartFor(kv: KvLike, long: Goal, baseline: Baseline | 
 export interface LongPace {
   status: Status;
   lines: string[];
+  /** Fat lost per week since the start (null before it can be judged). */
+  actualFatPerWeekKg: number | null;
+  /** When the goal would be reached at a pace a little above the actual one (null when it is reached or cannot be told). */
+  proposedEnd: string | null;
 }
 
 /** Actual pace against the pace the long goal needs, and the date the goal would be reached at the actual pace. Judged from 3 weeks after the start. */
@@ -222,23 +234,33 @@ export function longPace(start: LongStart | null, baseline: Baseline | null, lon
   const goalFat = (long.targetWeightKg * long.targetBodyFatPercent) / 100;
   const fatNow = baseline.weightKg - baseline.leanMassKg;
   const weeks = weeksBetween(start.date, today);
-  if (weeks < 3) return { status: "early", lines: [`ペースの判定は、${md(addDays(start.date, 21))}以降に出ます（${md(start.date)}の体を出発点に、実際の減り方を見ます）。`] };
+  const none = { actualFatPerWeekKg: null, proposedEnd: null };
+  if (weeks < 3) return { status: "early", lines: [`ペースの判定は、${md(addDays(start.date, 21))}以降に出ます（${md(start.date)}の体を出発点に、実際の減り方を見ます）。`], ...none };
   const lost = start.fatKg - fatNow;
   const actual = lost / weeks;
-  const weeksLeft = Math.max(0.1, weeksBetween(today, long.endDate));
-  const needed = (fatNow - goalFat) / weeksLeft;
-  const plannedFromStart = (start.fatKg - goalFat) / Math.max(1, weeksBetween(start.date, long.endDate));
-  if (fatNow <= goalFat + 0.2) return { status: "ok", lines: ["脂肪量は、目標に届いています。"] };
-  const lines = [`実際のペース：脂肪は${md(start.date)}から${round1(lost)}kg減（週${round2(actual)}kg）。目標の期限までに必要なのは、週${round2(needed)}kgです。`];
-  let status: Status;
-  if (actual >= plannedFromStart * 0.8) status = "ok";
-  else if (actual >= plannedFromStart * 0.5) status = "watch";
-  else status = "behind";
+  const reached = fatNow <= goalFat + 0.2;
+  const rawLeft = weeksBetween(today, long.endDate);
+  // the date at a pace a little above the actual one (never slower than 0.12 kg a week, so the date stays within reach of a plan)
+  const pace = Math.max(actual * 1.2, 0.12);
+  const proposedEnd = reached ? null : addDays(today, Math.min(450, Math.ceil(((fatNow - goalFat) / pace) * 7)));
+  const ymd = (d: string): string => `${d.slice(0, 4)}年${md(d)}`;
+  const head = `実際のペース：脂肪は${md(start.date)}から${round1(lost)}kg減（週${round2(actual)}kg）。`;
+  if (reached) return { status: "ok", lines: [`${head}脂肪量は、目標に届いています。`], actualFatPerWeekKg: round2(actual), proposedEnd: null };
+  if (rawLeft <= 0) {
+    return { status: "behind", lines: [`${head}期限（${ymd(long.endDate)}）を過ぎましたが、脂肪があと${round1(fatNow - goalFat)}kg残っています。同じ目標のまま、期限を${ymd(proposedEnd!)}ごろに延ばすか、目標を見直します。`], actualFatPerWeekKg: round2(actual), proposedEnd };
+  }
+  if (rawLeft < 2) {
+    return { status: "behind", lines: [`${head}期限（${ymd(long.endDate)}）まであと${Math.round(rawLeft * 7)}日で、脂肪があと${round1(fatNow - goalFat)}kg残っています。この日数では届きません。期限を${ymd(proposedEnd!)}ごろに延ばすか、目標を見直します。`], actualFatPerWeekKg: round2(actual), proposedEnd };
+  }
+  const needed = (fatNow - goalFat) / rawLeft;
+  const ratio = needed > 0 ? actual / needed : 1;
+  const status: Status = ratio >= 0.85 ? "ok" : ratio >= 0.55 ? "watch" : "behind";
+  const lines = [`${head}期限までに必要なのは、週${round2(needed)}kgです。`];
   if (status === "ok") lines.push("目標に向けて、順調なペースです。");
   else if (actual > 0.02) {
     const reach = addDays(today, Math.ceil(((fatNow - goalFat) / actual) * 7));
-    lines.push(`このペースが続くと、目標に届くのは${reach.slice(0, 4)}年${md(reach)}ごろです（期限は${long.endDate.slice(0, 4)}年${md(long.endDate)}）。期限を延ばすか、体脂肪率の目標を緩めるか、週0.3〜0.5kgのペースを取り戻す（食事を1日200〜300kcal減らす、など）かを考えます。`);
+    lines.push(`このままのペースだと、目標に届くのは${ymd(reach)}ごろです（期限は${ymd(long.endDate)}）。期限を${ymd(proposedEnd!)}ごろに延ばす、体脂肪率の目標を緩める、週0.3〜0.5kgのペースを取り戻す（食事を1日200〜300kcal減らす、など）かを考えます。`);
   } else lines.push("脂肪が、ほとんど減っていません。このままだと、期限までに届きません。期限や目標の見直しを、おすすめします。");
-  return { status, lines };
+  return { status, lines, actualFatPerWeekKg: round2(actual), proposedEnd };
 }
 // ---- END OF midgoal.ts ----
