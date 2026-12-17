@@ -974,7 +974,7 @@ const PLAN_PROBES: { label: string; path: string; params?: Record<string, string
 
 async function diagnose(request: Request, env: ReportJobEnv, kv: KvLike, state: { signedIn: boolean; passwordAccepted: boolean }): Promise<Response> {
   const form = (text = "", out = ""): Response =>
-    page("Garminのプランの診断", `${note(text)}<p>時計のプラン（ワークアウト）の中身が、読めるかを調べます。読み取りだけで、何も変更しません。</p>${out}<form method="post" action="/report/diag">${PASSWORD_FIELD}<button>診断する</button></form>`);
+    page("Garminのワークアウトの診断", `${note(text)}<p>時計のワークアウト（ワークアウト）の中身が、読めるかを調べます。読み取りだけで、何も変更しません。</p>${out}<form method="post" action="/report/diag">${PASSWORD_FIELD}<button>診断する</button></form>`);
   if (!env.MCP_ADMIN_PASSWORD) return page("未設定", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503);
   if (request.method === "GET") return form();
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
