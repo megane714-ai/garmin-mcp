@@ -547,8 +547,8 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
     const lines = ["確認があります。"];
     if (questions.length) lines.push(`・種目の確認：${questions.length}件（ホームでボタンを押すだけです）`);
     const waiting = updates.length - fresh.length;
-    if (waiting > 0) lines.push(`・プランの更新が、まだ済んでいません：${waiting}件（ホームのプランで、更新したら「更新した」を押してください）`);
-    if (fresh.length) lines.push(`・プランの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
+    if (waiting > 0) lines.push(`・ワークアウトの更新が、まだ済んでいません：${waiting}件（ホームのワークアウトで、更新したら「更新した」を押してください）`);
+    if (fresh.length) lines.push(`・ワークアウトの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
     if (newRecords.length) lines.push(`・自己ベスト更新：${newRecords.length}種目\n${newRecords.slice(0, 3).map(describeRecord).join("\n")}`);
     if (deloadDue && insights.deload.message) lines.push(`・軽い週の提案：詳しくはホームで`);
     const brief = await kv.get(`coach:brief:${today}`);
@@ -589,7 +589,7 @@ export async function notifyPlanUpdates(env: BotEnv, kv: KvLike, now: Date, call
     if (!fresh.length) return 0;
     const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
     const origin = await siteOrigin(kv);
-    await send(ctx, `プランの重量を更新してください。\nGarmin Connectのプランは、実績が自動では反映されないため、次回も古い重量が出ます。\n\n${fresh.slice(0, 8).map(describePlanUpdate).join("\n")}${fresh.length > 8 ? `\nほか${fresh.length - 8}件` : ""}`, origin ? { inline_keyboard: [[{ text: "ホームで成績を見る", url: `${origin}/report/home` }]] } : undefined);
+    await send(ctx, `ワークアウトの重量を更新してください。\nGarmin Connectのワークアウトは、実績が自動では反映されないため、次回も古い重量が出ます。\n\n${fresh.slice(0, 8).map(describePlanUpdate).join("\n")}${fresh.length > 8 ? `\nほか${fresh.length - 8}件` : ""}`, origin ? { inline_keyboard: [[{ text: "ホームで成績を見る", url: `${origin}/report/home` }]] } : undefined);
     for (const u of fresh) told[planUpdateKey(u)] = planUpdateValue(u);
     await kv.put(PLAN_NOTICE_KEY, JSON.stringify(told), { expirationTtl: 90 * 86400 });
     return fresh.length;
