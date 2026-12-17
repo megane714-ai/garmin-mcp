@@ -21,7 +21,7 @@ import { askAi, type LlmEnv } from "./weekly-report";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { levelName, pushPullBalance, strengthLevels, type GroupLevel, type PushPull } from "./strength-level";
 import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
-import { describeMissed, exerciseHistory, missedExercises, todayTarget } from "./history";
+import { describeMissed, exerciseHistory, missedExercises, todayTarget, type MissedExercise } from "./history";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
@@ -386,13 +386,13 @@ const stateText = (s: string): string => (s === "ready" ? "回復" : s === "reco
 function recoveryDonuts(d: Data): string {
   const R = 24;
   const C = 2 * Math.PI * R;
-  return `<div class="donuts">${d.recovery
+  return `<div style="display:grid;grid-template-columns:repeat(${Math.max(1, d.recovery.length)},1fr);gap:2px">${d.recovery
     .map((r) => {
       const color = r.state === "ready" || r.state === "untrained" ? "var(--ok)" : r.state === "recovering" ? "var(--warn)" : "var(--bad)";
       const pct = r.state === "untrained" ? 100 : Math.max(0, Math.min(100, r.percent));
-      return `<div class="dn"><svg viewBox="0 0 60 60" role="img" aria-label="${escapeHtml(r.group)} ${r.state === "untrained" ? "未実施" : `${r.percent}%`}"><circle cx="30" cy="30" r="${R}" fill="none" stroke="var(--bar)" stroke-width="7"/><circle cx="30" cy="30" r="${R}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${Math.round((C * pct) / 100 * 10) / 10} ${Math.round(C * 10) / 10}" transform="rotate(-90 30 30)"${r.state === "untrained" ? ' opacity="0.35"' : ""}/><text x="30" y="34" text-anchor="middle" font-size="13" font-weight="700" fill="var(--ink)">${r.state === "untrained" ? "－" : r.percent}</text></svg><b>${escapeHtml(r.group)}</b></div>`;
+      return `<div class="dn" style="gap:0;font-size:11px"><svg style="width:38px;height:38px" viewBox="0 0 60 60" role="img" aria-label="${escapeHtml(r.group)} ${r.state === "untrained" ? "未実施" : `${r.percent}%`}"><circle cx="30" cy="30" r="${R}" fill="none" stroke="var(--bar)" stroke-width="7"/><circle cx="30" cy="30" r="${R}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${Math.round((C * pct) / 100 * 10) / 10} ${Math.round(C * 10) / 10}" transform="rotate(-90 30 30)"${r.state === "untrained" ? ' opacity="0.35"' : ""}/><text x="30" y="34" text-anchor="middle" font-size="20" font-weight="700" fill="var(--ink)">${r.state === "untrained" ? "－" : r.percent}</text></svg><b style="font-size:11px">${escapeHtml(r.group)}</b></div>`;
     })
-    .join("")}</div><div class="sub" style="margin-top:8px">数字は回復度（％）の目安です。緑＝回復、黄＝回復中、赤＝疲労あり。</div>`;
+    .join("")}</div>`;
 }
 
 function levelCard(d: Data): string {
@@ -409,12 +409,30 @@ function levelCard(d: Data): string {
   return `<div class="card">${rows}<div class="sub" style="margin-top:8px">体重${d.baseline.weightKg}kgに対する、推定1RMの比で、公開されている基準（Strength Level）と比べた目安です。基準のある種目だけを判定しています（三頭筋・腹など、基準のない部位は出ません）。基準どうしの換算に数％の誤差があり、マシンやケーブルは、機種で負荷が変わります。数字は絶対ではなく、部位の間の差を見るためのものです。</div></div>`;
 }
 
+type Tilt = { label: string; chip: string; pushPct: number } | null;
+function tiltOf(p: PushPull): Tilt {
+  const total = p.pushSets + p.pullSets;
+  if (total <= 0 || p.ratio === null) return null;
+  const pushPct = Math.round((p.pushSets / total) * 100);
+  if (p.ratio < 0.8) return { label: "押す寄り", chip: "hold", pushPct };
+  if (p.ratio > 1.25) return { label: "引く寄り", chip: "gray", pushPct };
+  return { label: "釣り合い", chip: "up", pushPct };
+}
+
+/** A bar split into push (left) and pull (right) with a mark at 50%, so the lean is seen at once. */
+function tiltBar(p: PushPull, tilt: NonNullable<Tilt>, bare = false): string {
+  const top = bare ? "" : `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub)"><span>押す ${p.pushSets}セット</span><span>引く ${p.pullSets}セット</span></div>`;
+  const bottom = bare ? "" : `<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--sub)"><span>胸・肩・三頭筋</span><span>背中・二頭筋</span></div>`;
+  return `${top}<div style="position:relative;display:flex;height:12px;border-radius:6px;overflow:hidden;margin:3px 0"><i style="width:${tilt.pushPct}%;background:var(--accent)"></i><i style="flex:1;background:var(--ok)"></i><u style="position:absolute;left:50%;top:-2px;bottom:-2px;width:2px;background:var(--ink);opacity:.7"></u></div>${bottom}`;
+}
+
 function pushPullCard(d: Data): string {
   const p = d.pushPull;
-  if (!p.weekly.some((w) => w.sets > 0)) return `<div class="card sub">直近4週間の記録が、まだありません。</div>`;
+  const tilt = tiltOf(p);
+  if (!tilt) return `<div class="card sub">直近4週間の記録が、まだありません。</div>`;
   const max = Math.max(1, ...p.weekly.map((w) => w.sets));
   const bars = p.weekly.map((w) => `<div class="row"><span class="name">${escapeHtml(w.group)}</span><span class="bar"><i style="width:${Math.round((w.sets / max) * 100)}%"></i></span><span class="num">週${w.sets}</span></div>`).join("");
-  return `<div class="card"><div>押す ${p.pushSets}セット／引く ${p.pullSets}セット（週平均、直近4週間）${p.ratio !== null ? `　引く÷押す ＝ <b>${p.ratio}</b>` : ""}</div>${bars}${p.notes.map((n) => `<div class="sub" style="margin-top:6px">${escapeHtml(n)}</div>`).join("")}<div class="sub" style="margin-top:6px">押す＝胸・肩・三頭筋、引く＝背中・二頭筋。引くほうが、押すのと同じか多いのが、肩や姿勢のために、よく使われる目安です。</div></div>`;
+  return `<div class="card"><div style="margin-bottom:6px"><span class="chip ${tilt.chip}">${tilt.label}</span> <span class="sub">週平均・直近4週間（中央の線が、同じ量）</span></div>${tiltBar(p, tilt)}<div style="margin-top:10px">${bars}</div>${p.notes.map((n) => `<div class="sub" style="margin-top:6px">${escapeHtml(n)}</div>`).join("")}<div class="sub" style="margin-top:6px">引くほうが、押すのと同じか少し多いのが、肩や姿勢のために、よく使われる目安です（目安：引く÷押す 0.8〜1.25 を釣り合いとしています）。</div></div>`;
 }
 
 function balanceCard(d: Data): string {
@@ -430,13 +448,24 @@ function balanceCard(d: Data): string {
 }
 
 function insightCards(d: Data): string {
+  const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
+  const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
+  return rec + del;
+}
+
+/** A compact digest of the analysis tab for the home screen. */
+function analysisSummary(d: Data): string {
   const lag: { group: string; reason: string }[] = d.balance.filter((r) => r.lagging).map((r) => ({ group: r.group, reason: r.reasons[0] ?? "" }));
   for (const g of d.levels) if (g.behind && !lag.some((x) => x.group === g.group)) lag.push({ group: g.group, reason: `強さの水準が、最も強い部位より${g.gap}段階低い` });
   const top2 = lag.slice(0, 2);
-  const lagging = top2.length ? `<a class="card warn linkcard" href="/report/home?tab=analysis"><b>遅れ気味の部位：${top2.map((r) => escapeHtml(r.group)).join("・")}</b><span class="sub">${escapeHtml(top2[0]!.reason)}</span></a>` : "";
-  const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
-  const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
-  return lagging + rec + del;
+  const tilt = tiltOf(d.pushPull);
+  const row = (label: string, body: string): string => `<div style="display:flex;gap:10px;align-items:baseline;margin:6px 0"><span class="sub" style="width:5.6em;flex:none;white-space:nowrap">${label}</span><div style="flex:1">${body}</div></div>`;
+  const strong = d.levels.length ? d.levels[0]! : null;
+  const weak = d.levels.find((g) => g.behind) ?? null;
+  const levelRow = strong ? row("強さ", weak ? `<b>${escapeHtml(weak.group)}</b>が遅れ気味 <span class="sub">（${escapeHtml(strong.group)}より${weak.gap}段階低い）</span>` : `<span class="chip up">大きな差なし</span> <span class="sub">${d.levels.length > 1 ? "基準のある種目で比較" : "比較できる部位が1つだけ"}</span>`) : "";
+  const volRow = row("週の量", top2.length ? `<b>${top2.map((r) => escapeHtml(r.group)).join("・")}</b>が遅れ気味 <span class="sub">${escapeHtml(top2[0]!.reason)}</span>` : `<span class="chip up">目標に届いています</span>`);
+  const ppRow = tilt ? row("押す／引く", `<span class="chip ${tilt.chip}">${tilt.label}</span> <span class="sub">押す${d.pushPull.pushSets}：引く${d.pushPull.pullSets}セット</span>${tiltBar(d.pushPull, tilt, true)}`) : "";
+  return `<a class="card linkcard" href="/report/home?tab=analysis" style="display:block"><div class="sub">分析の概要　›</div>${levelRow}${ppRow}${volRow}</a>`;
 }
 
 function restCard(d: Data): string {
@@ -464,10 +493,10 @@ function recoveryList(d: Data): string {
 // ---------------------------------------------------------------- tabs
 
 function conditionCard(c: Condition | null): string {
-  if (!c) return `<div class="card sub">睡眠やBody Batteryのデータを、まだ取得できていません。</div>`;
-  const cell = (label: string, value: string, sub = ""): string => `<div><span class="sub">${label}</span><b>${value}</b>${sub ? `<span class="sub">${sub}</span>` : ""}</div>`;
+  if (!c) return `<div class="sub">睡眠やBody Batteryのデータを、まだ取得できていません。</div>`;
+  const cell = (label: string, value: string, sub = ""): string => `<div style="text-align:center;line-height:1.25"><span class="sub" style="font-size:11px;display:block">${label}</span><b style="font-size:17px">${value}</b>${sub ? `<span class="sub" style="font-size:11px;display:block">${sub}</span>` : ""}</div>`;
   const hrvJa = c.hrvStatus ? ({ BALANCED: "良好", UNBALANCED: "乱れ", LOW: "低い", POOR: "不良" } as Record<string, string>)[c.hrvStatus.toUpperCase()] ?? c.hrvStatus : "";
-  return `<div class="big4">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:4px">${shortDate(c.date)}のデータ</div>`;
+  return `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
 }
 
 function weekStrip(d: Data): string {
@@ -500,7 +529,7 @@ function recentBody(d: Data, plan: string, sessions: StoredWorkout[]): string {
       return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${target ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : ""}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
     })
     .join("");
-  const notes = missed.length ? `<div class="card warn"><b>前回やらなかった種目</b>${missed.map((m) => `<div class="sub">・${escapeHtml(describeMissed(m))}${m.kind === "none" ? "　→ 今回は、やるのがおすすめです" : ""}</div>`).join("")}</div>` : "";
+  const notes = missedBlock(missed);
   return `${notes}${rows}`;
 }
 
@@ -510,7 +539,7 @@ function otherWorkouts(d: Data, exclude: string[]): string {
   const groups = groupByPlan(shownWorkouts(d)).filter((g) => !exclude.includes(g.plan)).slice(0, 8);
   if (!groups.length) return "";
   return `<h3>ほかのワークアウトの、直近の実績</h3>${groups
-    .map((g) => `<details><summary>${escapeHtml(g.plan)}<span>${shortDate(g.sessions[0]!.date)}${ready.has(g.plan) ? `・回復${ready.get(g.plan)}%` : ""}${missedExercises(g.sessions).some((m) => m.kind === "none") ? '・<b class="warn-t">未実施あり</b>' : ""}</span></summary>${recentBody(d, g.plan, g.sessions)}</details>`)
+    .map((g) => `<details><summary>${escapeHtml(g.plan)}<span>${shortDate(g.sessions[0]!.date)}${ready.has(g.plan) ? `・回復${ready.get(g.plan)}%` : ""}${missedExercises(g.sessions).some((m) => m.kind === "none" && m.regular) ? '・<b class="warn-t">未実施あり</b>' : ""}</span></summary>${recentBody(d, g.plan, g.sessions)}</details>`)
     .join("")}`;
 }
 
@@ -563,9 +592,9 @@ function weatherText(w: Weather | null): string {
 function coachCard(d: Data): string {
   const c = d.coach;
   const body = c.brief
-    ? `<div style="line-height:1.7">${escapeHtml(c.brief)}</div>`
+    ? `<div style="line-height:1.55;font-size:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
     : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
-  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:8px"><b>コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
+  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:13px"><b>全文を見る・コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
 }
 
 function proposalCard(p: Proposal): string {
@@ -589,10 +618,10 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 
 function tabHome(d: Data, query: URLSearchParams): string {
   return `${weekStrip(d)}
-<h2>今日の調子</h2>${coachCard(d)}<div class="card">${conditionCard(d.condition)}</div><div class="card"><div class="sub" style="margin-bottom:8px">筋肉の回復</div>${recoveryDonuts(d)}</div>
+<h2>今日の調子</h2>${coachCard(d)}<div class="card" style="padding-top:8px;padding-bottom:8px">${conditionCard(d.condition)}<div class="sub" style="font-size:11px;margin:6px 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
 <h2>トレーニングを始める</h2>${suggestToday(d, query)}${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
-${questionCards(d)}${insightCards(d)}
+${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
 }
 
@@ -758,8 +787,16 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
 }
 
 function missedNote(sessions: StoredWorkout[]): string {
-  const m = missedExercises(sessions);
-  return m.length ? `<div class="card warn"><b>前回やらなかった種目</b>${m.map((x) => `<div class="sub">・${escapeHtml(describeMissed(x))}</div>`).join("")}</div>` : "";
+  return missedBlock(missedExercises(sessions));
+}
+
+/** What the last session left out: the usual ones first (do them next), then the ones done only now and then (for a day when there is time). */
+function missedBlock(m: MissedExercise[]): string {
+  const usual = m.filter((x) => x.regular);
+  const rare = m.filter((x) => !x.regular);
+  const a = usual.length ? `<div class="card warn"><b>前回やらなかった種目</b>${usual.map((x) => `<div class="sub">・${escapeHtml(describeMissed(x))}${x.kind === "none" ? "　→ 今回は、やるのがおすすめです" : ""}</div>`).join("")}</div>` : "";
+  const b = rare.length ? `<div class="card"><b>最近、やっていない種目</b><div class="sub">ときどき行う種目です（直近6回のうち）。余裕のある日に、どうぞ。</div>${rare.map((x) => `<div class="sub">・${escapeHtml(describeMissed(x))}</div>`).join("")}</div>` : "";
+  return a + b;
 }
 
 function hiddenList(d: Data): string {
