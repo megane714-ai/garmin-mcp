@@ -4,7 +4,7 @@
  *   ホーム  today's condition, the week at a glance, what to train today, plan updates
  *   記録    history by date or by Garmin plan
  *   分析    volume, sets per muscle group, weight progress of an exercise, muscle recovery (an estimate)
- *   プラン  plans that need a new weight, next week's schedule
+ *   ワークアウト  plans that need a new weight, next week's schedule
  *   体      body composition, goals
  *   設定    (the gear in the corner) links to every setting page
  *
@@ -20,12 +20,12 @@ export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
-import { exerciseHistory, todayTarget } from "./history";
+import { describeMissed, exerciseHistory, missedExercises, todayTarget } from "./history";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
-import { ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
+import { loadHiddenWorkouts, setWorkoutHidden, ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
 import { deloadCheck, describeRecord, detectRecords, restAnalysis, restText as restClock, type DeloadCheck, type PersonalRecord, type RestRow } from "./insights";
 import { estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
 import {
@@ -110,6 +110,9 @@ export interface Data {
   homeReadings: HomeReading[];
   baseline: Baseline | null;
   /** The phase the coach chose (approved), and the code-made check of the long goal against the body now. */
+  hidden: string[];
+  /** Names of the workouts suggested for now (so the list of the others leaves them out). */
+  suggestedNow: string[];
   focus: string[];
   balance: BalanceRow[];
   records: PersonalRecord[];
@@ -225,6 +228,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   ]);
   const withWarmups = applyAliases(raw, aliases);
   const focus = await loadFocus(kv);
+  const hidden = await loadHiddenWorkouts(kv);
   const named = stripWarmups(withWarmups, settings);
   const warmupCounts: Record<string, number> = {};
   for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
@@ -239,7 +243,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     named,
     warmupCounts,
     advice,
-    updates: visibleUpdates(withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60))), advice), acks),
+    updates: visibleUpdates(withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60) && !hidden.includes(w.name))), advice), acks),
     acks,
     condition,
     recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides),
@@ -250,6 +254,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     questions: await pendingQuestions(kv, today),
     homeReadings: homeReadings.slice(-60),
     baseline: bodyBaseline(body, homeReadings, today),
+    hidden,
+    suggestedNow: [],
     focus,
     balance: evaluateBalance(split, targets, focus, today),
     records: detectRecords(split, today, 3),
@@ -361,7 +367,7 @@ function adviceChip(a?: ExerciseAdvice): string {
 }
 
 function updateCard(u: PlanUpdate): string {
-  return `<div class="card warn"><b>プランを更新してください</b><div style="margin-top:4px"><b class="ink">${escapeHtml(u.exercise)}</b>　<span class="sub">${escapeHtml(u.plan)}</span></div><div>${kgText(u.planKg)} → <b class="ink">${kgText(u.newKg)}</b></div><div class="sub">${escapeHtml(u.reason)}</div></div>`;
+  return `<div class="card warn"><b>ワークアウトを更新してください</b><div style="margin-top:4px"><b class="ink">${escapeHtml(u.exercise)}</b>　<span class="sub">${escapeHtml(u.plan)}</span></div><div>${kgText(u.planKg)} → <b class="ink">${kgText(u.newKg)}</b></div><div class="sub">${escapeHtml(u.reason)}</div></div>`;
 }
 
 function progressBars(d: Data): string {
@@ -448,15 +454,47 @@ function weekStrip(d: Data): string {
 const MINUTE_CHOICES = [30, 45, 60, 90];
 
 /** Today's pick from the watch's own plans, for the time the person has. */
+/** The workouts that are not hidden (for the lists and the suggestions). */
+const shownWorkouts = (d: Data): StoredWorkout[] => d.named.filter((w) => !d.hidden.includes(w.name));
+
+/** Last record of each exercise of one workout, today's target, and what was left out last time (for the start of a workout). */
+function recentBody(d: Data, plan: string, sessions: StoredWorkout[]): string {
+  const latest = sessions[0];
+  if (!latest) return "";
+  const missed = missedExercises(sessions);
+  const rows = latest.exercises
+    .filter((e) => e.sets.some((s) => typeof s.reps === "number" && s.reps > 0))
+    .map((e) => {
+      const advice = d.advice.find((x) => x.exercise === e.exercise);
+      const hist = exerciseHistory(sessions, e.exercise, 2);
+      const target = todayTarget(hist[0], advice, advice?.repRange ?? defaultRepRange(e.exercise));
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${target ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : ""}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
+    })
+    .join("");
+  const notes = missed.length ? `<div class="card warn"><b>前回やらなかった種目</b>${missed.map((m) => `<div class="sub">・${escapeHtml(describeMissed(m))}${m.kind === "none" ? "　→ 今回は、やるのがおすすめです" : ""}</div>`).join("")}</div>` : "";
+  return `${notes}${rows}`;
+}
+
+/** The other workouts, with their last records folded: what to look at when starting. */
+function otherWorkouts(d: Data, exclude: string[]): string {
+  const ready = new Map(candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today).map((c) => [c.plan, c.readiness] as const));
+  const groups = groupByPlan(shownWorkouts(d)).filter((g) => !exclude.includes(g.plan)).slice(0, 8);
+  if (!groups.length) return "";
+  return `<h3>ほかのワークアウトの、直近の実績</h3>${groups
+    .map((g) => `<details><summary>${escapeHtml(g.plan)}<span>${shortDate(g.sessions[0]!.date)}${ready.has(g.plan) ? `・回復${ready.get(g.plan)}%` : ""}${missedExercises(g.sessions).some((m) => m.kind === "none") ? '・<b class="warn-t">未実施あり</b>' : ""}</span></summary>${recentBody(d, g.plan, g.sessions)}</details>`)
+    .join("")}`;
+}
+
 function suggestToday(d: Data, query: URLSearchParams): string {
   const asked = Number(query.get("min"));
   const minutes = MINUTE_CHOICES.includes(asked) ? asked : 60;
-  const all = candidatePlans(d.named, d.recovery, d.progress, d.today);
+  const all = candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today);
   const gym = gymContext(d.named, d.today, d.gymDays);
   const pick = packForTime(all, minutes, gym);
   const picked = pick.picked;
+  d.suggestedNow = picked.map((c) => c.plan);
   const seg = `<div class="seg">${MINUTE_CHOICES.map((m) => `<a class="${m === minutes ? "on" : ""}" href="/report/home?tab=home&min=${m}">${m}分</a>`).join("")}</div>`;
-  if (!all.length) return `${seg}<div class="card sub">時計のプランの記録がまだありません。</div>`;
+  if (!all.length) return `${seg}<div class="card sub">時計のワークアウトの記録がまだありません。</div>`;
   const kgNow = (plan: string, exercise: string, kg: number | null): string => {
     const u = d.updates.find((x) => x.plan === plan && x.exercise === exercise);
     if (u) return `<span class="up-t">${kgText(u.newKg)}</span>`;
@@ -465,25 +503,24 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const cards = picked
     .map(
       (c) =>
-        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><b>${escapeHtml(c.plan)}</b><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}</div>`,
+        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><b>${escapeHtml(c.plan)}</b><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
     )
     .join("");
-  const others = all.filter((c) => !picked.includes(c)).slice(0, 4);
-  const rest = others.length ? `<h3>ほかのプラン</h3><div class="chips">${others.map((c) => `<span class="chip ${c.readiness >= READY_PERCENT ? "gray" : "hold"}">${escapeHtml(c.plan)} ${c.readiness >= READY_PERCENT ? `約${c.minutes}分` : `回復${c.readiness}%`}</span>`).join("")}</div>` : "";
-  const none = picked.length ? "" : `<div class="card sub">${pick.minutes}分に収まる、回復済みのプランがありません。${gym.yesterday || gym.tomorrow ? "休養の日にできます。" : "時間を長くするか、回復を優先する日にできます。"}</div>`;
+  const rest = "";
+  const none = picked.length ? "" : `<div class="card sub">${pick.minutes}分に収まる、回復済みのワークアウトがありません。${gym.yesterday || gym.tomorrow ? "休養の日にできます。" : "時間を長くするか、回復を優先する日にできます。"}</div>`;
   const gymNote = pick.note ? `<div class="card warn"><b>${escapeHtml(pick.note)}</b>${pick.skippedForGym.length ? `<div class="sub">見送り：${pick.skippedForGym.map(escapeHtml).join("・")}</div>` : ""}</div>` : "";
-  return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、プランに入れる重量です。</div>`;
+  return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、ワークアウトに入れる重量です。</div>`;
 }
 
-function questionBlock(q: Question): string {
+function questionBlock(q: Question, back = "plan"): string {
   return `<div class="card warn"><div style="white-space:pre-wrap">${escapeHtml(q.text)}</div>${q.options
-    .map((o) => `<form method="post" action="/report/home" style="margin:0"><input type="hidden" name="action" value="answer"><input type="hidden" name="ex" value="${escapeHtml(q.exercise)}"><input type="hidden" name="kind" value="${q.kind}"><input type="hidden" name="value" value="${escapeHtml(o.value)}"><input type="hidden" name="back" value="plan"><button>${escapeHtml(o.label)}</button></form>`)
+    .map((o) => `<form method="post" action="/report/home" style="margin:0"><input type="hidden" name="action" value="answer"><input type="hidden" name="ex" value="${escapeHtml(q.exercise)}"><input type="hidden" name="kind" value="${q.kind}"><input type="hidden" name="value" value="${escapeHtml(o.value)}"><input type="hidden" name="back" value="${back}"><button>${escapeHtml(o.label)}</button></form>`)
     .join("")}</div>`;
 }
 
 function questionCards(d: Data): string {
   if (!d.questions.length) return "";
-  const cards = d.questions.slice(0, 6).map(questionBlock).join("");
+  const cards = d.questions.slice(0, 6).map((q) => questionBlock(q, "home")).join("");
   return `<h2>確認（${d.questions.length}件）</h2>${cards}${d.questions.length > 6 ? `<div class="sub">ほか${d.questions.length - 6}件は、答えると表示されます。</div>` : ""}`;
 }
 
@@ -522,18 +559,18 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 }
 
 function tabHome(d: Data, query: URLSearchParams): string {
-  return `${weekStrip(d)}${coachCard(d)}${questionCards(d)}
-${insightCards(d)}<h2>今日のコンディション</h2><div class="card">${conditionCard(d.condition)}</div>
-<h2>筋肉の回復</h2><div class="card">${recoveryDonuts(d)}</div>
-<h2>今日のおすすめ</h2>${suggestToday(d, query)}
-${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>プランの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
+  return `${weekStrip(d)}
+<h2>今日の調子</h2>${coachCard(d)}<div class="card">${conditionCard(d.condition)}</div><div class="card"><div class="sub" style="margin-bottom:8px">筋肉の回復</div>${recoveryDonuts(d)}</div>
+<h2>トレーニングを始める</h2>${suggestToday(d, query)}${otherWorkouts(d, d.suggestedNow)}
+${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
+${questionCards(d)}${insightCards(d)}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
 }
 
 function tabLog(d: Data, query: URLSearchParams): string {
   const date = query.get("date");
   const view = query.get("view") === "plan" ? "plan" : "date";
-  const toggle = `<div class="seg"><a class="${view === "date" ? "on" : ""}" href="/report/home?tab=log">日付別</a><a class="${view === "plan" ? "on" : ""}" href="/report/home?tab=log&view=plan">プラン別</a></div>`;
+  const toggle = `<div class="seg"><a class="${view === "date" ? "on" : ""}" href="/report/home?tab=log">日付別</a><a class="${view === "plan" ? "on" : ""}" href="/report/home?tab=log&view=plan">ワークアウト別</a></div>`;
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
     const day = d.named.filter((w) => w.date === date);
     const blocks = day
@@ -561,7 +598,7 @@ function tabLog(d: Data, query: URLSearchParams): string {
             const prevKg = before ? workingKg(before.exercises.find((x) => x.exercise === e.exercise)?.sets ?? []) : null;
             const nowKg = workingKg(e.sets);
             const change = prevKg !== null && nowKg !== null && nowKg !== prevKg ? `${nowKg > prevKg ? "▲" : "▼"}${kgText(Math.abs(nowKg - prevKg))}` : prevKg !== null && nowKg !== null ? "＝" : "";
-            return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${change.startsWith("▲") ? "up-t" : change.startsWith("▼") ? "dn-t" : "sub"}">${escapeHtml(change)} ${spark(history)}</span></div><div class="sets">${escapeHtml(describeSets(e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0)))}</div><div class="chips">${adviceChip(d.advice.find((a) => a.exercise === e.exercise))}${stale.some((u) => u.exercise === e.exercise) ? `<span class="chip hold">プラン更新</span>` : ""}</div></div>`;
+            return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${change.startsWith("▲") ? "up-t" : change.startsWith("▼") ? "dn-t" : "sub"}">${escapeHtml(change)} ${spark(history)}</span></div><div class="sets">${escapeHtml(describeSets(e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0)))}</div><div class="chips">${adviceChip(d.advice.find((a) => a.exercise === e.exercise))}${stale.some((u) => u.exercise === e.exercise) ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div></div>`;
           })
           .join("");
         return `<details${i === 0 ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${stale.length ? `・<b class="warn-t">更新${stale.length}</b>` : ""}</span></summary>${rows}</details>`;
@@ -683,17 +720,26 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `プランへ <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">プラン更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "プランを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map(questionBlock).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `次回の重量 <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "ワークアウトを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map((q) => questionBlock(q)).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
-  const planMute = `<div style="margin-top:8px">${postForm({ action: "plan-ack", mode: "mute-plan", plan }, "このプランは今後、通知しない", "ghost")}</div>`;
-  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${rows}${planMute}</details>`;
+  const planMute = `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "mute-plan", plan }, "このワークアウトは今後、通知しない", "ghost")}${postForm({ action: "workout-hide", plan, mode: "hide" }, "このワークアウトを非表示にする", "ghost")}</div>`;
+  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${missedNote(sessions)}${rows}${planMute}</details>`;
+}
+
+function missedNote(sessions: StoredWorkout[]): string {
+  const m = missedExercises(sessions);
+  return m.length ? `<div class="card warn"><b>前回やらなかった種目</b>${m.map((x) => `<div class="sub">・${escapeHtml(describeMissed(x))}</div>`).join("")}</div>` : "";
+}
+
+function hiddenList(d: Data): string {
+  return d.hidden.length ? `<h2>非表示のワークアウト</h2>${d.hidden.map((n) => `<div class="card"><div>${escapeHtml(n)}</div>${postForm({ action: "workout-hide", plan: n, mode: "show" }, "再表示する", "ghost")}</div>`).join("")}` : "";
 }
 
 function mutedList(d: Data): string {
   const rows = [
-    ...d.acks.mutedPlans.map((plan) => ({ label: `${plan}（プラン全体）`, form: postForm({ action: "plan-ack", mode: "unmute-plan", plan }, "通知を再開", "ghost") })),
+    ...d.acks.mutedPlans.map((plan) => ({ label: `${plan}（ワークアウト全体）`, form: postForm({ action: "plan-ack", mode: "unmute-plan", plan }, "通知を再開", "ghost") })),
     ...d.acks.muted.map((k) => {
       const [plan, ...rest] = k.split("|");
       return { label: `${plan}／${rest.join("|")}`, form: postForm({ action: "plan-ack", mode: "unmute", plan: plan ?? "", exercise: rest.join("|") }, "通知を再開", "ghost") };
@@ -703,17 +749,17 @@ function mutedList(d: Data): string {
 }
 
 function tabPlan(d: Data): string {
-  const groups = groupByPlan(d.named).slice(0, 14);
+  const groups = groupByPlan(shownWorkouts(d)).slice(0, 14);
   const needing = new Set(d.updates.map((u) => u.plan));
   // plans that need new weights first, then by latest workout
   const ordered = [...groups.filter((g) => needing.has(g.plan)), ...groups.filter((g) => !needing.has(g.plan))];
   const sheets = ordered.map((g, i) => planSheet(d, g.plan, g.sessions, i < Math.max(1, needing.size) && needing.has(g.plan) || i === 0)).join("");
   const banner = d.updates.length
-    ? `<div class="card warn"><b>プランの更新が${d.updates.length}件あります</b><div class="sub">下のプランを開いて、「プランへ ◯kg」の重量を、Garmin Connectのプランに入力してください。</div></div>`
-    : `<div class="card"><span class="up-t">✔</span> 更新が必要なプランはありません。</div>`;
+    ? `<div class="card warn"><b>ワークアウトの更新が${d.updates.length}件あります</b><div class="sub">下のワークアウトを開いて、「次回の重量 ◯kg」の重量を、Garmin Connectのワークアウトに入力してください。</div></div>`
+    : `<div class="card"><span class="up-t">✔</span> 更新が必要なワークアウトはありません。</div>`;
   return `${banner}
-<h2>時計のプラン</h2><div class="card sub">時計のプランの中身は、Garminから直接は読めません。そのため、各プランは「直近の記録」から再現しています（休憩時間は、記録された平均です）。</div>${sheets || `<div class="card sub">記録がありません。</div>`}
-<h2>今週の残り</h2><div class="card">${progressBars(d)}</div>${mutedList(d)}
+<h2>時計のワークアウト</h2><div class="card sub">時計のワークアウトの中身は、Garminから直接は読めません。そのため、各ワークアウトは「直近の記録」から再現しています（休憩時間は、記録された平均です）。</div>${sheets || `<div class="card sub">記録がありません。</div>`}
+<h2>今週の残り</h2><div class="card">${progressBars(d)}</div>${mutedList(d)}${hiddenList(d)}
 <div class="links" style="margin-top:12px"><a href="/report/targets">部位の目標</a><a href="/report/exercises">種目の設定</a><a href="/report/plan">いつもの予定</a><a href="/report/suggest">提案を見る</a></div>`;
 }
 
@@ -802,7 +848,7 @@ ${group("送信と実行", [
     ["送信の設定", "朝のまとめ、日報、週報の曜日と時刻", "/report/settings"],
     ["実行", "同期、レポートの作成と送信", "/report/run"],
     ["Telegramの接続", "ボットの接続を、設定し直す", "/telegram/setup"],
-    ["Garminのプランの診断", "時計のプランが読めるかの診断", "/report/diag"],
+    ["Garminのワークアウトの診断", "時計のワークアウトが読めるかの診断", "/report/diag"],
   ])}`;
 }
 
@@ -817,7 +863,7 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
     case "analysis":
       return { title: "分析", body: tabAnalysis(d, query), tab };
     case "plan":
-      return { title: "プラン", body: tabPlan(d), tab };
+      return { title: "ワークアウト", body: tabPlan(d), tab };
     case "body":
       return { title: "ボディ", body: tabBody(d, query), tab };
     case "coach":
@@ -844,7 +890,8 @@ export async function currentInsights(kv: KvLike, now: Date): Promise<{ records:
 export async function currentPlanUpdates(kv: KvLike, now: Date): Promise<PlanUpdate[]> {
   const today = japanTime(now).date;
   const [raw, aliases, overrides, settings] = await Promise.all([loadWorkouts(kv, shiftDate(today, -60)), loadAliases(kv), loadGroupOverrides(kv), loadExerciseSettings(kv)]);
-  const named = stripWarmups(applyAliases(raw, aliases), settings);
+  const hidden = await loadHiddenWorkouts(kv);
+  const named = stripWarmups(applyAliases(raw, aliases), settings).filter((w) => !hidden.includes(w.name));
   return visibleUpdates(withAdvice(planUpdates(named), adviseExercises(splitMixedWorkouts(named, overrides), settings, today)), await loadPlanAcks(kv));
 }
 
@@ -876,7 +923,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     const form = await request.formData();
     if (String(form.get("action") ?? "") === "answer") {
       await applyAnswer(kv, jstDate(now), String(form.get("ex") ?? ""), String(form.get("kind") ?? ""), String(form.get("value") ?? ""));
-      return new Response(null, { status: 303, headers: { Location: String(form.get("back") ?? "") === "plan" ? "/report/home?tab=plan" : "/report/home", "Cache-Control": "no-store" } });
+      return new Response(null, { status: 303, headers: { Location: String(form.get("back") ?? "") === "plan" ? "/report/home?tab=plan" : "/report/home?tab=home", "Cache-Control": "no-store" } });
     }
     const action = String(form.get("action") ?? "");
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
@@ -899,6 +946,10 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       const done = await decideProposal(kv, String(form.get("id") ?? ""), String(form.get("decision") ?? "") === "yes", jstDate(now));
       if (String(form.get("from") ?? "") === "body") return new Response(null, { status: 303, headers: { Location: `/report/home?tab=body&msg=${encodeURIComponent(done ?? "この提案は、すでに処理されています。")}`, "Cache-Control": "no-store" } });
       return back(done ?? "この提案は、すでに処理されています。");
+    }
+    if (action === "workout-hide") {
+      await setWorkoutHidden(kv, String(form.get("plan") ?? ""), String(form.get("mode") ?? "") === "hide");
+      return new Response(null, { status: 303, headers: { Location: "/report/home?tab=plan", "Cache-Control": "no-store" } });
     }
     if (action === "balance-focus") {
       await saveFocus(kv, form.getAll("focus").map(String));
