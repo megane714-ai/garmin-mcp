@@ -386,10 +386,14 @@ function insightCards(d: Data): string {
 function restCard(d: Data): string {
   if (!d.rest.length) return `<div class="card sub">休憩時間の記録が、まだ足りません（各種目で、2セット以上の休憩が記録された日が必要です）。</div>`;
   const rows = d.rest
-    .slice(0, 12)
-    .map((r) => `<tr><td>${escapeHtml(r.exercise)}</td><td>${restClock(r.averageSec)}</td><td>${restClock(r.recentSec)}</td><td>${r.flag === "long" ? '<span class="chip hold">長め</span>' : r.flag === "short" ? '<span class="chip gray">短め</span>' : ""}</td></tr>`)
+    .slice(0, 14)
+    .map((r) => {
+      const chip = r.flag === "long" ? ' <span class="chip hold">長め</span>' : r.flag === "short" ? ' <span class="chip gray">短め</span>' : "";
+      const recent = Math.abs(r.recentSec - r.averageSec) >= 20 ? `<div class="sub">直近3回 ${restClock(r.recentSec)}</div>` : "";
+      return `<tr><td>${escapeHtml(r.exercise)}${chip}${recent}</td><td style="white-space:nowrap;text-align:right">${restClock(r.averageSec)}</td><td style="white-space:nowrap;text-align:right" class="sub">${restClock(r.ideal[0])}〜${restClock(r.ideal[1])}</td></tr>`;
+    })
     .join("");
-  return `<div class="card"><table><tr><th>種目</th><th>平均</th><th>直近3回</th><th></th></tr>${rows}</table><div class="sub" style="margin-top:8px">セット間の休憩の平均です（直近60日）。「長め」は、全種目の中央値の1.4倍以上です。意図した休憩（重い種目は長く、など）かどうかを、見てください。</div></div>`;
+  return `<div class="card"><table style="width:100%"><tr><th style="text-align:left">種目</th><th style="text-align:right;white-space:nowrap">平均</th><th style="text-align:right;white-space:nowrap">目安</th></tr>${rows}</table><div class="sub" style="margin-top:8px">セット間の休憩の平均（分:秒）です。直近60日の記録です。目安は、種目の種類に合わせた休憩です。多関節は2〜3分、単関節は1:30〜2:30、腹・ふくらはぎは1〜2分です（休憩が2分以上あるほうが、1分ほどより筋肥大に有利とされます）。目安の上端の1.25倍を超えると「長め」、下端の0.75倍を下回ると「短め」です。</div></div>`;
 }
 
 function recoveryList(d: Data): string {
