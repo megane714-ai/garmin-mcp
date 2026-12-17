@@ -72,7 +72,16 @@ export function planUpdates(workouts: StoredWorkout[]): PlanUpdate[] {
           reason = `前回（${before!.date.slice(5).replace("-", "/")}）は${kgText(prevEnd)}まで上げましたが、今回は${kgText(first)}から始まっています`;
         }
       }
-      if (newKg !== first) out.push({ plan, exercise: e.exercise, planKg: first, newKg, reason });
+      if (newKg !== first) {
+        out.push({ plan, exercise: e.exercise, planKg: first, newKg, reason });
+        continue;
+      }
+      // Started heavier than last time: the plan on the watch is not readable, so it cannot be known whether it was changed beforehand
+      // or only for that day. Ask once ("done" in the app clears it for this weight).
+      const prevFirst = pw[0];
+      if (prevFirst !== undefined && first > prevFirst) {
+        out.push({ plan, exercise: e.exercise, planKg: prevFirst, newKg: first, reason: `前回は${kgText(prevFirst)}から、${latest.date.slice(5).replace("-", "/")}は${kgText(first)}から始めました。ウォッチのワークアウトも${kgText(first)}になっているか、確認してください` });
+      }
     }
   }
   return out;
