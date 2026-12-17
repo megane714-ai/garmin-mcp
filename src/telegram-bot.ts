@@ -541,11 +541,13 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
     const toldRecords = (await kv.get("tg:records")) ?? "";
     const newRecords = insights.records.filter((r) => !toldRecords.split("|").includes(`${r.exercise}@${r.date}`));
     const deloadDue = insights.deload.suggest && (await kv.get("tg:deload")) !== weekKey(today);
-    if (!questions.length && !fresh.length && !newRecords.length && !deloadDue) return false;
+    if (!questions.length && !updates.length && !newRecords.length && !deloadDue) return false;
     const ctx: Ctx = { env, kv, call: call ?? makeTgCall(env.TELEGRAM_BOT_TOKEN), now, chatId: String(env.TELEGRAM_CHAT_ID), fetchImpl: (input, init) => fetch(input, init) };
     const origin = await siteOrigin(kv);
     const lines = ["確認があります。"];
     if (questions.length) lines.push(`・種目の確認：${questions.length}件（ホームでボタンを押すだけです）`);
+    const waiting = updates.length - fresh.length;
+    if (waiting > 0) lines.push(`・プランの更新が、まだ済んでいません：${waiting}件（ホームのプランで、更新したら「更新した」を押してください）`);
     if (fresh.length) lines.push(`・プランの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
     if (newRecords.length) lines.push(`・自己ベスト更新：${newRecords.length}種目\n${newRecords.slice(0, 3).map(describeRecord).join("\n")}`);
     if (deloadDue && insights.deload.message) lines.push(`・軽い週の提案：詳しくはホームで`);
