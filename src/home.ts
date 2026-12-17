@@ -185,7 +185,10 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   // today's condition: use the saved one if it is fresh, else ask Garmin (never fails the page)
   let condition = await latestCondition(kv, today, shiftDate);
   const fresh = condition && condition.date === today && condition.savedAt && now.getTime() - new Date(condition.savedAt).getTime() < 3 * 3600 * 1000;
-  if (!fresh && hooks.refreshCondition) {
+  // asking Garmin takes seconds: at most once in 30 minutes, even when it fails (so every page view does not wait for it)
+  const triedAt = await kv.get("cond:tried");
+  if (!fresh && hooks.refreshCondition && (!triedAt || now.getTime() - Date.parse(triedAt) > 30 * 60 * 1000)) {
+    await kv.put("cond:tried", now.toISOString(), { expirationTtl: 3600 });
     try {
       await hooks.refreshCondition(now);
       condition = await latestCondition(kv, today, shiftDate);
