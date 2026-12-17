@@ -356,7 +356,9 @@ export function splitMixedWorkouts(workouts: StoredWorkout[], overrides: GroupOv
   const out: StoredWorkout[] = [];
   for (const w of workouts) {
     if (w.source === "manual" && !w.exercises.length) continue; // a manual entry that was undone
-    if (GROUP_WORDS.some((g) => w.name.includes(g)) || w.source === "manual") {
+    // a name with one group ("胸") is left as it is; a name with two or more ("胸・三頭筋") is split like a mixed session, each exercise going to its own group
+    const named = new Set(GROUP_WORDS.filter((g) => w.name.includes(g)).map((g) => (g === "足" ? "脚" : g)));
+    if (named.size === 1 || w.source === "manual") {
       out.push(w);
       continue;
     }
