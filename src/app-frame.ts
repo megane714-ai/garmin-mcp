@@ -87,7 +87,7 @@ const TABS: { key: string; label: string }[] = [
   { key: "home", label: "ホーム" },
   { key: "log", label: "記録" },
   { key: "analysis", label: "分析" },
-  { key: "plan", label: "プラン" },
+  { key: "plan", label: "ワークアウト" },
   { key: "body", label: "ボディ" },
 ];
 
