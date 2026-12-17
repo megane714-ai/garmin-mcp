@@ -475,6 +475,9 @@ function repsAt(sets: SetEntry[], weight: number | null): number[] {
 }
 
 /** One recommendation per exercise, from the most recent session of that exercise. */
+/** The heaviest dumbbells at home (the adjustable pair of 3 to 40 kg, per hand). */
+export const HOME_DUMBBELL_MAX_KG = 40;
+
 export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSettings, asOf?: string): ExerciseAdvice[] {
   const today = asOf ?? workouts.reduce((latest, w) => (w.date > latest ? w.date : latest), "");
   const sessions = new Map<string, { date: string; group: string; sets: SetEntry[] }[]>();
@@ -498,6 +501,9 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     const repMax = setting.repMax ?? defaultMax;
     const step = setting.incrementKg ?? DEFAULT_INCREMENT_KG;
     const weight = workingWeight(last.sets);
+    // the heaviest home dumbbells (the second pair) are 40 kg each: above that the load cannot go up, so the reps are stretched like on a machine at its limit
+    const cap = setting.maxWeightKg ?? (/ダンベル/.test(name) ? HOME_DUMBBELL_MAX_KG : undefined);
+    const limitName = setting.maxWeightKg !== undefined ? "マシン" : "ダンベル";
     const reps = repsAt(last.sets, weight);
     const fewest = Math.min(...reps);
     const allAtTop = reps.length >= 2 && reps.every((r) => r >= repMax);
@@ -515,16 +521,16 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "hold_weight";
       target = `${repMax}回を、フォームと可動域を整えながら`;
       reason = `${setting.holdUntil.slice(5).replace("-", "/")}まで、重量を据え置く設定です（慣れるまで）。回数を安定させ、動作をゆっくり、可動域を広く、を意識します。`;
-    } else if (weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg && reps.length >= 2 && fewest >= repMin && !(reps.every((r) => r >= Math.max(repMax, MACHINE_MAX_REP_TOP)))) {
+    } else if (weight !== null && cap !== undefined && weight >= cap && reps.length >= 2 && fewest >= repMin && !(reps.every((r) => r >= Math.max(repMax, MACHINE_MAX_REP_TOP)))) {
       // The weight cannot go up: stretch the reps (limited loads work for growth up to about 30 reps when sets end near failure)
       const top = Math.max(repMax, MACHINE_MAX_REP_TOP);
       action = "add_reps";
       target = `全セット${top}回（最少は${fewest}回）`;
-      reason = `マシンの上限（${setting.maxWeightKg}kg）のため、重量ではなく回数を伸ばします。余力0〜2回まで追い込む前提で、全セット${top}回を目指します。`;
-    } else if (allAtTop && weight !== null && setting.maxWeightKg !== undefined && weight >= setting.maxWeightKg) {
+      reason = `${limitName}の上限（${cap}kg）のため、重量ではなく回数を伸ばします。余力0〜2回まで追い込む前提で、全セット${top}回を目指します。`;
+    } else if (allAtTop && weight !== null && cap !== undefined && weight >= cap) {
       action = "machine_max";
       target = `${weight}kgのまま、1回ごとの質を上げる`;
-      reason = `マシンの上限（${setting.maxWeightKg}kg）で、全${reps.length}セットが${Math.max(repMax, MACHINE_MAX_REP_TOP)}回以上です。次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
+      reason = `${limitName}の上限（${cap}kg）で、全${reps.length}セットが${Math.max(repMax, MACHINE_MAX_REP_TOP)}回以上です。次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
     } else if (allAtTop) {
       action = "increase";
       next = weight === null ? null : round(weight + step, 2);
