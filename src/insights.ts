@@ -4,7 +4,7 @@
  */
 
 import type { Condition } from "./recovery";
-import type { StoredWorkout } from "./weekly-report";
+import { exerciseProfile, type StoredWorkout } from "./weekly-report";
 
 type SetLike = { reps: number | null; weightKg: number | null; restSec?: number | null };
 
@@ -117,18 +117,23 @@ export interface RestRow {
   /** Average of the last 3 sessions. */
   recentSec: number;
   sessions: number;
+  /** Rest that suits this kind of exercise, seconds [from, to]. */
+  ideal: [number, number];
   flag: "long" | "short" | null;
 }
 
 /**
  * Rest between sets per exercise over the last 60 days (only rests of 10 s to 10 min are counted, so a break in the middle of a session is not).
- * "Long"/"short" = at least 1.4x / at most 0.6x of the middle value across all exercises, and a difference of 30 s or more.
+ * Flags follow the research, not the person's own middle value (resting 2 min or more is good for hypertrophy, so 2 min is never "long"):
+ * "long" = over 3:30 for a multi-joint lift, over 3:00 for the rest; "short" = under 1:30 for a multi-joint lift, under 0:45 for the rest.
+ * Sets the watch recorded without an exercise name are left out.
  */
 export function restAnalysis(workouts: StoredWorkout[], today: string): RestRow[] {
   const per = new Map<string, { date: string; avg: number }[]>();
   for (const w of workouts) {
     if (day(today) - day(w.date) > 60) continue;
     for (const e of w.exercises) {
+      if (e.exercise === "unknown exercise") continue;
       const rests = e.sets.map((s) => s.restSec).filter((r): r is number => typeof r === "number" && r >= 10 && r <= 600);
       if (rests.length < 2) continue;
       const list = per.get(e.exercise) ?? [];
@@ -140,17 +145,24 @@ export function restAnalysis(workouts: StoredWorkout[], today: string): RestRow[
   for (const [exercise, list] of per) {
     list.sort((a, b) => a.date.localeCompare(b.date));
     const mean = (xs: { avg: number }[]): number => Math.round(xs.reduce((a, b) => a + b.avg, 0) / xs.length);
-    rows.push({ exercise, averageSec: mean(list), recentSec: mean(list.slice(-3)), sessions: list.length, flag: null });
+    rows.push({ exercise, averageSec: mean(list), recentSec: mean(list.slice(-3)), sessions: list.length, ideal: idealRest(exercise), flag: null });
   }
-  if (rows.length >= 3) {
-    const sorted = rows.map((r) => r.averageSec).sort((a, b) => a - b);
-    const mid = sorted[Math.floor(sorted.length / 2)];
-    for (const r of rows) r.flag = r.averageSec >= mid * 1.4 && r.averageSec - mid >= 30 ? "long" : r.averageSec <= mid * 0.6 && mid - r.averageSec >= 30 ? "short" : null;
-  }
+  for (const r of rows) r.flag = r.averageSec > r.ideal[1] * 1.25 ? "long" : r.averageSec < r.ideal[0] * 0.75 ? "short" : null;
   return rows.sort((a, b) => b.averageSec - a.averageSec);
 }
 
-export const restText = (sec: number): string => `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, "0")}秒`;
+/**
+ * Rest that suits the kind of exercise. Multi-joint lifts: 2 to 3 min (resting 2 min or more gives more growth than about 1 min; Schoenfeld 2016, Singer 2024).
+ * Single-joint and the rest: 1:30 to 2:30 (shorter is enough because less fatigue builds up). Abs and calves: 1 to 2 min.
+ */
+export function idealRest(name: string): [number, number] {
+  const kind = exerciseProfile(name).kind;
+  if (kind === "compound") return [120, 180];
+  if (kind === "core") return [60, 120];
+  return [90, 150];
+}
+
+export const restText = (sec: number): string => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 
 export function describeRecord(r: PersonalRecord): string {
   return `${r.exercise}：推定1RMが ${r.previous}kg → ${r.e1rm}kg`;
