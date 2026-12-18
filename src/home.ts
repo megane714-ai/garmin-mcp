@@ -121,6 +121,7 @@ export interface Data {
   hidden: string[];
   /** Names of the workouts suggested for now (so the list of the others leaves them out). */
   suggestedNow: string[];
+  suggestedMinutes: number;
   focus: string[];
   balance: BalanceRow[];
   records: PersonalRecord[];
@@ -268,6 +269,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     pushPull: pushPullBalance(split, today),
     hidden,
     suggestedNow: [],
+    suggestedMinutes: 60,
     focus,
     balance: evaluateBalance(split, targets, focus, today),
     records: detectRecords(split, today, 3),
@@ -580,9 +582,10 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const minutes = MINUTE_CHOICES.includes(asked) ? asked : 60;
   const all = candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today);
   const gym = gymContext(d.named, d.today, d.gymDays);
-  const pick = packForTime(all, minutes, gym);
+  const pick = packForTime(all, minutes, gym, minutes >= 90 ? 3 : 2);
   const picked = pick.picked;
   d.suggestedNow = picked.map((c) => c.plan);
+  d.suggestedMinutes = minutes;
   const seg = `<div class="seg">${MINUTE_CHOICES.map((m) => `<a class="${m === minutes ? "on" : ""}" href="/report/home?tab=home&min=${m}">${m}分</a>`).join("")}</div>`;
   if (!all.length) return `${seg}<div class="card sub">時計のワークアウトの記録がまだありません。</div>`;
   const kgNow = (plan: string, exercise: string, kg: number | null): string => {
@@ -592,8 +595,8 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   };
   const cards = picked
     .map(
-      (c) =>
-        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><b>${escapeHtml(c.plan)}</b><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
+      (c, i) =>
+        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><span><span class="chip up">おすすめ${picked.length > 1 ? i + 1 : ""}</span> <b>${escapeHtml(c.plan)}</b></span><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
     )
     .join("");
   const rest = "";
@@ -623,11 +626,13 @@ function weatherText(w: Weather | null): string {
 }
 
 function coachCard(d: Data): string {
+  // the recommended workouts are written by the code (always the same as the cards below, for the minutes chosen), not by the AI
+  const pickLine = `<div style="margin-top:8px;font-size:14px"><span class="chip up">今日のおすすめ（${d.suggestedMinutes}分）</span> <b>${d.suggestedNow.length ? d.suggestedNow.map(escapeHtml).join(" ＋ ") : "休養、または時間を長くして探す"}</b></div>`;
   const c = d.coach;
   const body = c.brief
     ? `<div style="line-height:1.55;font-size:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
     : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
-  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:13px"><b>全文を見る・コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
+  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}${pickLine}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:13px"><b>全文を見る・コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
 }
 
 function proposalCard(p: Proposal): string {
@@ -650,9 +655,10 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 }
 
 function tabHome(d: Data, query: URLSearchParams): string {
+  const sug = suggestToday(d, query); // first: it decides the recommended workouts the coach card shows
   return `${weekStrip(d)}
 <h2>今日の調子</h2>${coachCard(d)}<div class="card" style="padding-top:8px;padding-bottom:8px">${conditionCard(d.condition)}<div class="sub" style="font-size:11px;margin:6px 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
-<h2>トレーニングを始める</h2>${suggestToday(d, query)}${otherWorkouts(d, d.suggestedNow)}
+<h2>トレーニングを始める</h2>${sug}${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
