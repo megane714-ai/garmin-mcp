@@ -27,7 +27,7 @@ import { describeMissed, exerciseHistory, missedExercises, todayTarget, type Mis
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
-import { candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
+import { isGymDayToday, isGymWorkout, candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { loadHiddenWorkouts, setWorkoutHidden, ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
 import { deloadCheck, describeRecord, detectRecords, restAnalysis, restText as restClock, type DeloadCheck, type PersonalRecord, type RestRow } from "./insights";
 import { estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
@@ -572,9 +572,12 @@ function otherWorkouts(d: Data, exclude: string[]): string {
   const ready = new Map(candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today).map((c) => [c.plan, c.readiness] as const));
   const groups = groupByPlan(shownWorkouts(d)).filter((g) => !exclude.includes(g.plan)).slice(0, 8);
   if (!groups.length) return "";
-  return `<h3>ほかのワークアウトの、直近の実績</h3>${groups
-    .map((g) => `<details><summary>${escapeHtml(g.plan)}<span>${shortDate(g.sessions[0]!.date)}${ready.has(g.plan) ? `・回復${ready.get(g.plan)}%` : ""}${missedExercises(g.sessions).some((m) => m.kind === "none" && m.regular) ? '・<b class="warn-t">未実施あり</b>' : ""}</span></summary>${recentBody(d, g.plan, g.sessions)}</details>`)
-    .join("")}`;
+  const row = (g: (typeof groups)[number]): string =>
+    `<details><summary>${escapeHtml(g.plan)}<span>${shortDate(g.sessions[0]!.date)}${ready.has(g.plan) ? `・回復${ready.get(g.plan)}%` : ""}${missedExercises(g.sessions).some((m) => m.kind === "none" && m.regular) ? '・<b class="warn-t">未実施あり</b>' : ""}</span></summary>${recentBody(d, g.plan, g.sessions)}</details>`;
+  const isGym = (g: (typeof groups)[number]): boolean => isGymWorkout(g.sessions[0]!);
+  const home = groups.filter((g) => !isGym(g));
+  const gymG = groups.filter(isGym);
+  return `${home.length ? `<h3>家のワークアウト：ほかの直近の実績</h3>${home.map(row).join("")}` : ""}${gymG.length ? `<h3>体育館のワークアウト（週1回ほど）</h3>${gymG.map(row).join("")}` : ""}`;
 }
 
 function suggestToday(d: Data, query: URLSearchParams): string {
@@ -582,7 +585,13 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const minutes = MINUTE_CHOICES.includes(asked) ? asked : 60;
   const all = candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today);
   const gym = gymContext(d.named, d.today, d.gymDays);
-  const pick = packForTime(all, minutes, gym, minutes >= 90 ? 3 : 2);
+  // Home and gym workouts are kept apart: the gym (about once a week) is recommended only on a gym day; otherwise only home workouts are packed into the time
+  const gymDay = isGymDayToday(d.named, d.today, d.gymDays);
+  const gymPlans = all.filter((c) => c.gym);
+  const homePlans = all.filter((c) => !c.gym);
+  const gymPick = gymDay ? gymPlans.find((c) => c.readiness >= 50) ?? gymPlans[0] : undefined;
+  const homePick = packForTime(homePlans, minutes, gym, minutes >= 90 ? 3 : 2);
+  const pick = gymPick ? { ...homePick, picked: [gymPick], note: "今日はジムの日の見込みです。体育館のワークアウトが、おすすめです。" } : homePick;
   const picked = pick.picked;
   d.suggestedNow = picked.map((c) => c.plan);
   d.suggestedMinutes = minutes;
@@ -596,11 +605,11 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const cards = picked
     .map(
       (c, i) =>
-        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><span><span class="chip up">おすすめ${picked.length > 1 ? i + 1 : ""}</span> <b>${escapeHtml(c.plan)}</b></span><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
+        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><span><span class="chip up">${c.gym ? "ジムの日のおすすめ" : `おすすめ${picked.length > 1 ? i + 1 : ""}`}</span> <b>${escapeHtml(c.plan)}</b></span><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
     )
     .join("");
   const rest = "";
-  const none = picked.length ? "" : `<div class="card sub">${pick.minutes}分に収まる、回復済みのワークアウトがありません。${gym.yesterday || gym.tomorrow ? "休養の日にできます。" : "時間を長くするか、回復を優先する日にできます。"}</div>`;
+  const none = picked.length ? "" : `<div class="card sub">${pick.minutes}分に収まる、回復済みの家のワークアウトがありません。${gym.yesterday || gym.tomorrow ? "休養の日にできます。" : "時間を長くするか、回復を優先する日にできます。"}</div>`;
   const gymNote = pick.note ? `<div class="card warn"><b>${escapeHtml(pick.note)}</b>${pick.skippedForGym.length ? `<div class="sub">見送り：${pick.skippedForGym.map(escapeHtml).join("・")}</div>` : ""}</div>` : "";
   return `${seg}${gymNote}${cards}${none}${rest}<div class="sub" style="margin-top:6px">回復の目安・今週の残り・前回からの日数で並べています。緑の重量は、ワークアウトに入れる重量です。</div>`;
 }
