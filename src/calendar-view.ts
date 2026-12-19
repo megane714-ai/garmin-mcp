@@ -88,7 +88,7 @@ export function calendarHtml(cv: CalView, ctx: CalContext): string {
   let detail = `<div class="card sub">日付をタップすると、その日の予定と記録が表示されます。</div>`;
   if (cv.date) {
     const v = dayView(cv.month, cv.routine, cv.date);
-    const plan = `<div class="card"><div class="top" style="display:flex;justify-content:space-between;align-items:center"><b>予定</b><a class="sub" style="color:var(--accent)" href="${href("input", cv.ym)}#d-${cv.date.slice(8)}">入力する ›</a></div><div class="chips">${SLOTS.map((s) => pill(s, v.busy.includes(s))).join("")}${pill("gym", v.gym)}</div>${v.items.length ? `<div style="margin-top:8px">${v.items.map(itemLine).join("")}</div>` : ""}${ctx.planned(cv.date) ? `<div class="sub" style="margin-top:8px">トレーニングの目安：${escapeHtml(ctx.planned(cv.date))}</div>` : ""}</div>`;
+    const plan = `<div class="card"><div class="top" style="display:flex;justify-content:space-between;align-items:center"><b>予定</b><a class="sub" style="color:var(--accent)" href="${href("input", cv.ym)}#d-${cv.date.slice(8)}">月で入力 ›</a></div><div class="chips">${SLOTS.map((s) => pill(s, v.busy.includes(s))).join("")}${pill("gym", v.gym)}</div>${v.items.length ? `<div style="margin-top:8px">${v.items.map(itemLine).join("")}</div>` : ""}${ctx.planned(cv.date) ? `<div class="sub" style="margin-top:8px">トレーニングの目安：${escapeHtml(ctx.planned(cv.date))}</div>` : ""}${dayEditForm(cv, cv.date)}</div>`;
     const work = ctx.detail(cv.date);
     detail = `<h2>${Number(cv.date.slice(5, 7))}月${Number(cv.date.slice(8))}日（${WD[dow(cv.date)]}）</h2>${plan}${work || `<div class="card sub">この日のワークアウトの記録はありません。</div>`}`;
   }
@@ -97,24 +97,34 @@ export function calendarHtml(cv: CalView, ctx: CalContext): string {
 
 const tg = (name: string, label: string, on: boolean): string => `<label class="tg"><input type="checkbox" name="${name}" value="1"${on ? " checked" : ""}><span>${label}</span></label>`;
 
+/** The editable part of one day: the four toggles, the memos (each with a delete button), and a place to add more. */
+function dayEditor(cv: CalView, date: string): string {
+  const dd = date.slice(8);
+  const v = dayView(cv.month, cv.routine, date);
+  const blanks = Math.min(2, MAX_ITEMS_PER_DAY - v.items.length);
+  const rows = v.items.map((it, k) => itemRow(dd, k, it, true)).join("");
+  const add = blanks > 0 ? `<details class="mini add"><summary>＋ 予定を追加</summary>${Array.from({ length: blanks }, (_, i) => itemRow(dd, v.items.length + i, { from: "", to: "", text: "" }, false)).join("")}</details>` : "";
+  return `<div class="pls">${SLOTS.map((s) => tg(`b_${dd}_${s}`, SLOT_LABEL[s], v.busy.includes(s))).join("")}${tg(`g_${dd}`, "ジム候補", v.gym)}</div>${rows}${add}`;
+}
+
 export function inputHtml(cv: CalView, ctx: { today: string }): string {
   const total = daysInMonth(cv.ym);
   const days: string[] = [];
   for (let n = 1; n <= total; n += 1) {
     const dd = String(n).padStart(2, "0");
     const date = `${cv.ym}-${dd}`;
-    const v = dayView(cv.month, cv.routine, date);
-    const rows = (items: CalItem[]): string =>
-      items.map((it, k) => itemRow(dd, k, it)).join("");
-    const blanks = Math.min(2, MAX_ITEMS_PER_DAY - v.items.length);
-    const add = blanks > 0 ? `<details class="mini add"><summary>＋ 予定を追加</summary>${Array.from({ length: blanks }, (_, i) => itemRow(dd, v.items.length + i, { from: "", to: "", text: "" })).join("")}</details>` : "";
     const w = dow(date);
     days.push(
-      `<div class="dayin${date === ctx.today ? " today" : ""}" id="d-${dd}"><div class="dh"><b>${n}</b><span class="${w === 0 ? "dn-t" : w === 6 ? "up-t" : "sub"}">（${WD[w]}）</span>${date === ctx.today ? `<span class="chip up">今日</span>` : ""}</div><div class="pls">${SLOTS.map((s) => tg(`b_${dd}_${s}`, SLOT_LABEL[s], v.busy.includes(s))).join("")}${tg(`g_${dd}`, "ジム候補", v.gym)}</div>${rows(v.items)}${add}</div>`,
+      `<div class="dayin${date === ctx.today ? " today" : ""}" id="d-${dd}"><div class="dh"><b>${n}</b><span class="${w === 0 ? "dn-t" : w === 6 ? "up-t" : "sub"}">（${WD[w]}）</span>${date === ctx.today ? `<span class="chip up">今日</span>` : ""}</div>${dayEditor(cv, date)}</div>`,
     );
   }
-  return `${seg(cv)}${nav(cv, "input")}${cv.msg ? `<div class="card"><b>${escapeHtml(cv.msg)}</b></div>` : ""}${cv.ym === ctx.today.slice(0, 7) ? `<a class="sub" style="color:var(--accent);display:block;margin:4px 2px" href="#d-${ctx.today.slice(8)}">今日の日付へ ↓</a>` : ""}<div class="sub" style="margin:4px 2px 8px">チェックは、予定がある時間帯です（初期値は、基本の予定）。トレーニングは、チェックのない時間帯に組まれます。時刻を入れた予定は、その時間帯のチェックも自動で入ります。予定の文字を消して保存すると、その予定は消えます。月を移動する前に、保存してください。</div>
-<form method="post" action="/report/home"><input type="hidden" name="action" value="cal-save"><input type="hidden" name="month" value="${cv.ym}">${days.join("")}<div class="savebar"><button type="submit">${Number(cv.ym.slice(5))}月の予定を保存する</button></div></form>`;
+  return `${seg(cv)}${nav(cv, "input")}${cv.msg ? `<div class="card"><b>${escapeHtml(cv.msg)}</b></div>` : ""}${cv.ym === ctx.today.slice(0, 7) ? `<a class="sub" style="color:var(--accent);display:block;margin:4px 2px" href="#d-${ctx.today.slice(8)}">今日の日付へ ↓</a>` : ""}<div class="sub" style="margin:4px 2px 8px">チェックは、予定がある時間帯です（初期値は、基本の予定）。トレーニングは、チェックのない時間帯に組まれます。時刻を入れた予定は、その時間帯のチェックも自動で入ります。予定の「削除」を押すと、その予定が消えます（ほかの変更も、同時に保存されます）。月を移動する前に、保存してください。</div>
+<form method="post" action="/report/home"><button type="submit" class="hid" tabindex="-1" aria-hidden="true">保存</button><input type="hidden" name="action" value="cal-save"><input type="hidden" name="month" value="${cv.ym}">${days.join("")}<div class="savebar"><button type="submit">${Number(cv.ym.slice(5))}月の予定を保存する</button></div></form>`;
+}
+
+/** Edit one day right under the calendar (change, add, delete) without leaving the page. */
+function dayEditForm(cv: CalView, date: string): string {
+  return `<details class="mini"><summary>この日の予定を、編集・追加・削除する</summary><form method="post" action="/report/home"><div class="dayin"><button type="submit" class="hid" tabindex="-1" aria-hidden="true">保存</button><input type="hidden" name="action" value="cal-save-day"><input type="hidden" name="date" value="${date}">${dayEditor(cv, date)}<div class="savebar" style="position:static;padding:8px 0 0"><button type="submit">この日を保存する</button></div></div></form></details>`;
 }
 
 const hourSelect = (name: string, key: string, value: string): string =>
@@ -124,9 +134,9 @@ const minuteSelect = (name: string, key: string, value: string): string => {
   return `<select name="${name}" data-k="${key}" aria-label="分">${Array.from({ length: 12 }, (_, i) => i * 5).map((m) => `<option value="${String(m).padStart(2, "0")}"${m === cur ? " selected" : ""}>${String(m).padStart(2, "0")}分</option>`).join("")}</select>`;
 };
 
-function itemRow(dd: string, k: number, it: CalItem): string {
+function itemRow(dd: string, k: number, it: CalItem, deletable: boolean): string {
   const n = `it_${dd}_${k}`;
-  return `<div class="it"><span class="tm">${hourSelect(`${n}_fh`, "fh", it.from)}${minuteSelect(`${n}_fm`, "fm", it.from)}</span><span>〜</span><span class="tm">${hourSelect(`${n}_eh`, "eh", it.to)}${minuteSelect(`${n}_em`, "em", it.to)}</span><input type="text" name="${n}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容"></div>`;
+  return `<div class="it"><span class="tm">${hourSelect(`${n}_fh`, "fh", it.from)}${minuteSelect(`${n}_fm`, "fm", it.from)}</span><span>〜</span><span class="tm">${hourSelect(`${n}_eh`, "eh", it.to)}${minuteSelect(`${n}_em`, "em", it.to)}</span><span class="tx"><input type="text" name="${n}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容">${deletable ? `<button type="submit" name="del" value="${dd}_${k}" class="xbtn" formnovalidate>削除</button>` : ""}</span></div>`;
 }
 
 /** "HH:MM" from the hour and minute fields ("" when the hour is empty). */
@@ -138,31 +148,39 @@ function readTime(form: FormData, name: string): string {
   return `${h.padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
-/** Reads the month form: every day of the month, kept only when it differs from the usual week. */
+/** One day of the form: kept only when it differs from the usual week. `del` is "DD_k" of a memo to drop. */
+function parseDay(form: FormData, ym: string, dd: string, routine: BusyMap, del: string): CalDay | null {
+  const date = `${ym}-${dd}`;
+  const items: CalItem[] = [];
+  for (let k = 0; k < MAX_ITEMS_PER_DAY + 2; k += 1) {
+    if (del === `${dd}_${k}`) continue;
+    const text = String(form.get(`it_${dd}_${k}_t`) ?? "").trim().slice(0, 40);
+    if (!text) continue;
+    const from = readTime(form, `it_${dd}_${k}_f`);
+    let to = readTime(form, `it_${dd}_${k}_e`);
+    if (!from || to <= from) to = ""; // the end must come after the start
+    items.push({ from, to, text });
+    if (items.length >= MAX_ITEMS_PER_DAY) break;
+  }
+  const checked = new Set<Slot>(SLOTS.filter((s) => form.get(`b_${dd}_${s}`) === "1"));
+  for (const it of items) for (const s of slotsOfRange(it.from, it.to)) checked.add(s);
+  const busy = SLOTS.filter((s) => checked.has(s));
+  const usual = routine[String(dow(date))] ?? [];
+  const day: CalDay = {};
+  if (busy.join() !== usual.join()) day.busy = busy;
+  if (form.get(`g_${dd}`) === "1") day.gym = true;
+  if (items.length) day.items = items;
+  return day.busy !== undefined || day.gym || day.items ? day : null;
+}
+
+/** Reads the month form: every day of the month. */
 export function parseMonthForm(form: FormData, ym: string, routine: BusyMap): CalMonth {
   const out: CalMonth = {};
+  const del = String(form.get("del") ?? "");
   for (let n = 1; n <= daysInMonth(ym); n += 1) {
     const dd = String(n).padStart(2, "0");
-    const date = `${ym}-${dd}`;
-    const items: CalItem[] = [];
-    for (let k = 0; k < MAX_ITEMS_PER_DAY + 2; k += 1) {
-      const text = String(form.get(`it_${dd}_${k}_t`) ?? "").trim().slice(0, 40);
-      if (!text) continue;
-      const from = readTime(form, `it_${dd}_${k}_f`);
-      let to = readTime(form, `it_${dd}_${k}_e`);
-      if (!from || to <= from) to = ""; // the end must come after the start
-      items.push({ from, to, text });
-      if (items.length >= MAX_ITEMS_PER_DAY) break;
-    }
-    const checked = new Set<Slot>(SLOTS.filter((s) => form.get(`b_${dd}_${s}`) === "1"));
-    for (const it of items) for (const s of slotsOfRange(it.from, it.to)) checked.add(s);
-    const busy = SLOTS.filter((s) => checked.has(s));
-    const usual = routine[String(dow(date))] ?? [];
-    const day: CalDay = {};
-    if (busy.join() !== usual.join()) day.busy = busy;
-    if (form.get(`g_${dd}`) === "1") day.gym = true;
-    if (items.length) day.items = items;
-    if (day.busy !== undefined || day.gym || day.items) out[date] = day;
+    const day = parseDay(form, ym, dd, routine, del);
+    if (day) out[`${ym}-${dd}`] = day;
   }
   return out;
 }
@@ -172,6 +190,19 @@ export async function saveMonthForm(kv: KvLike, form: FormData): Promise<string>
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) return "";
   await saveMonth(kv, ym, parseMonthForm(form, ym, await loadRoutine(kv)));
   return ym;
+}
+
+/** Saves one day (the form under the calendar) and leaves the rest of the month as it was. */
+export async function saveDayForm(kv: KvLike, form: FormData): Promise<string | null> {
+  const date = String(form.get("date") ?? "");
+  if (!isDate(date)) return null;
+  const ym = date.slice(0, 7);
+  const month = await loadMonth(kv, ym);
+  const day = parseDay(form, ym, date.slice(8), await loadRoutine(kv), String(form.get("del") ?? ""));
+  if (day) month[date] = day;
+  else delete month[date];
+  await saveMonth(kv, ym, month);
+  return date;
 }
 
 // ---- END OF calendar-view.ts ----
