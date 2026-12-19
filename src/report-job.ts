@@ -23,6 +23,7 @@ import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, apply
 import { digestDue, isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { fetchWeighings, recentBodyComposition, type TanitaEnv } from "./tanita";
 import { loadBodyComps } from "./bodycomp";
+import { effectiveWeek } from "./calendar";
 import { bodyBaseline, dailyReadings, keepHomeReadings, loadHomeReadings } from "./body-baseline";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 import {
@@ -32,7 +33,6 @@ import {
   loadPlanWeek,
   loadRoutine,
   nextMondayAfter,
-  savePlanWeek,
   saveRoutine,
   cleanBusy,
   SLOTS,
@@ -424,7 +424,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     manualLogs: await loadManualLogs(kv, start),
     goals: await loadGoals(kv),
     targets: await loadGroupTargets(kv),
-    planWeek: await loadPlanWeek(kv),
+    planWeek: await effectiveWeek(kv, nextMondayAfter(today), await loadPlanWeek(kv)),
     planRoutine: await loadRoutine(kv),
     placement: await loadGroupPlacement(kv),
   });
@@ -798,14 +798,13 @@ ${aliasForm}`,
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
 const WEEKDAY_NAMES = ["日", "月", "火", "水", "木", "金", "土"];
 
-/** One card per weekday: three "something planned" boxes (and, for the week form, a gym box). */
-function dayCards(prefix: string, busy: BusyMap, gymDays?: number[]): string {
+/** One row per weekday, side by side: the three time slots as toggles. */
+function dayCards(prefix: string, busy: BusyMap): string {
   return WEEK_ORDER.map((d) => {
     const boxes = SLOTS.map(
-      (s) => `<label style="margin-right:.8rem"><input type="checkbox" name="${prefix}b_${d}_${s}" value="1"${busy[String(d)]?.includes(s) ? " checked" : ""}> ${SLOT_LABEL[s]}</label>`,
+      (s) => `<label class="tg"><input type="checkbox" name="${prefix}b_${d}_${s}" value="1"${busy[String(d)]?.includes(s) ? " checked" : ""}><span>${SLOT_LABEL[s]}</span></label>`,
     ).join("");
-    const gym = gymDays ? `<label style="margin-left:.2rem"><input type="checkbox" name="${prefix}g_${d}" value="1"${gymDays.includes(d) ? " checked" : ""}> <b>ジム候補</b></label>` : "";
-    return `<div style="border:1px solid #ccc;border-radius:8px;padding:.5rem .7rem;margin:.4rem 0"><b>${WEEKDAY_NAMES[d]}</b>　${boxes}${gym}</div>`;
+    return `<div class="rrow"><b>${WEEKDAY_NAMES[d]}</b>${boxes}</div>`;
   }).join("");
 }
 
@@ -815,29 +814,18 @@ function readBusy(form: FormData, prefix: string): BusyMap {
   return cleanBusy(busy);
 }
 
-async function planPage(kv: KvLike, today: string, text = ""): Promise<Response> {
-  const weekStart = nextMondayAfter(today);
-  const [saved, routine] = [await loadPlanWeek(kv), await loadRoutine(kv)];
-  const same = saved?.weekStart === weekStart;
-  const status = same ? "この週の申告は済んでいます。" : "この週は未申告です。いつもの予定が入っています。";
+async function planPage(kv: KvLike, _today: string, text = ""): Promise<Response> {
+  const routine = await loadRoutine(kv);
   return page(
-    "来週の予定",
-    `${note(text)}<h2>来週（${escapeHtml(weekStart)} の週）</h2>
-<p>予定がある時間帯に、チェックを入れます（仕事、飲み会など）。トレーニングは、チェックのない時間帯に組まれます。次に、ジムに行けそうな日を選びます。${status}</p>
-<form method="post" action="/report/plan">
-<input type="hidden" name="mode" value="week">
-${dayCards("w_", same ? saved!.busy : routine, saved?.gymDays ?? [])}
-${PASSWORD_FIELD}
-<button type="submit">この週を保存する</button>
-</form>
-<h2>いつもの予定（初期値）</h2>
-<p style="font-size:14px">毎週ほぼ同じ予定を、ここに登録しておくと、上の欄に最初から入ります。初期値は、平日の午前・午後が予定ありです。</p>
+    "基本の予定",
+    `${note(text)}<p>毎週ほぼ同じ予定（仕事など）がある時間帯に、チェックを入れます。「記録・予定」タブの予定入力で、各日の初期値になります。日ごとの変更や、ジム候補の日、個別の予定は、そちらで入力します。初期値は、平日の午前・午後が予定ありです。</p>
 <form method="post" action="/report/plan">
 <input type="hidden" name="mode" value="routine">
-${dayCards("r_", routine)}
+<div class="card">${dayCards("r_", routine)}</div>
 ${PASSWORD_FIELD}
-<button type="submit">いつもの予定を保存する</button>
-</form>`,
+<button type="submit">基本の予定を保存する</button>
+</form>
+<div class="links" style="margin-top:12px"><a href="/report/home?tab=log&view=input">日々の予定を入力する</a></div>`,
   );
 }
 
@@ -1108,9 +1096,7 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
       await saveRoutine(kv, readBusy(form, "r_"));
       return planPage(kv, today, "いつもの予定を保存しました。");
     }
-    const gymDays = WEEK_ORDER.filter((d) => form.get(`w_g_${d}`) === "1");
-    await savePlanWeek(kv, { weekStart: nextMondayAfter(today), busy: readBusy(form, "w_"), gymDays });
-    return planPage(kv, today, "この週の予定を保存しました。");
+    return planPage(kv, today, "日ごとの予定は、「記録・予定」タブで入力してください。");
   }
 
   if (path === "/report/suggest") {
