@@ -12,6 +12,7 @@
  * Sign-in: the admin password once; then a signed cookie (30 days).
  */
 
+import { SPLASH } from "./splash";
 import { loadBodyComps, evaluateBodyComp, type BodyComp } from "./bodycomp";
 import { japanTime } from "./report-settings";
 import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCookie, sessionValid, shell } from "./app-frame";
@@ -567,16 +568,24 @@ function weekCount(d: Data, days: string[]): string {
   return `<div class="wc"><span>この週のトレーニング <b>${done}</b>/${aim}日${done >= aim ? "　達成！" : ""}</span><span class="dots">${dots}</span></div>`;
 }
 
-function weekStrip(d: Data, sel: string): string {
-  const days = sundayWeek(sel);
+/** First day of the strip: yesterday by default (so the days ahead are shown), or ?from=. */
+export function stripDays(today: string, from: string | null, sel: string = today): string[] {
+  const dflt = shiftDate(today, -1);
+  const start = isDate(from) ? from : sel < dflt ? sel : sel > shiftDate(dflt, 6) ? shiftDate(sel, -6) : dflt;
+  return Array.from({ length: 7 }, (_, i) => shiftDate(start, i));
+}
+
+function weekStrip(d: Data, sel: string, fromQ: string | null): string {
+  const days = stripDays(d.today, fromQ, sel);
+  const fq = isDate(fromQ) ? `&from=${fromQ}` : "";
   const min = query_min(d);
   const cells = days
     .map((day) => {
       const trained = d.split.some((w) => w.date === day && setCount(w) > 0);
-      return `<a href="/report/home?tab=home&date=${day}${min}" class="sd${day === d.today ? " today" : ""}${day === sel ? " sel" : ""}${trained ? " on" : ""}"><span>${weekdayOf(day)}</span><b>${Number(day.slice(8))}</b><i></i></a>`;
+      return `<a href="/report/home?tab=home&date=${day}${fq}${min}" class="sd${day === d.today ? " today" : ""}${day === sel ? " sel" : ""}${trained ? " on" : ""}"><span>${weekdayOf(day)}</span><b>${Number(day.slice(8))}</b><i></i></a>`;
     })
     .join("");
-  return `${weekCount(d, days)}<div class="strip">${cells}</div><div class="wk"><a href="/report/home?tab=home&date=${shiftDate(sel, -7)}${min}">‹ 前の週</a>${sel !== d.today ? `<a href="/report/home?tab=home${min}">今日へ</a>` : "<span></span>"}<a href="/report/home?tab=home&date=${shiftDate(sel, 7)}${min}">次の週 ›</a></div>`;
+  return `${weekCount(d, sundayWeek(sel))}<div class="strip">${cells}</div><div class="wk"><a href="/report/home?tab=home&date=${sel}&from=${shiftDate(days[0]!, -7)}${min}">‹ 前の週</a>${sel !== d.today || fq ? `<a href="/report/home?tab=home${min}">今日へ</a>` : "<span></span>"}<a href="/report/home?tab=home&date=${sel}&from=${shiftDate(days[0]!, 7)}${min}">次の週 ›</a></div>`;
 }
 const query_min = (d: Data): string => (d.suggestedMinutes && d.suggestedMinutes !== 60 ? `&min=${d.suggestedMinutes}` : "");
 
@@ -589,7 +598,7 @@ function nextWeekCard(d: Data): string {
   const start = nextMondayAfter(d.today);
   const rows = weekDigestOf(start, hc.months, hc.routine, hc.recurring);
   const open = rows.filter((r) => !r.confirmed).length;
-  return `<h2>来週の予定の確認（${shortDate(start)}〜${shortDate(shiftDate(start, 6))}）</h2><div class="card">${rows.map((r) => `<div class="wrow"><b>${WEEKDAYS[r.weekday]} ${shortDate(r.date)}</b><span>${escapeHtml(r.text)}${r.confirmed ? "" : ` <span class="sub">（基本の予定のまま）</span>`}</span></div>`).join("")}<div class="sub" style="margin-top:6px">${open ? `${open}日は、基本の予定のままです。抜けている予定がないか、確認してください。` : "すべての日に、予定が入っています。"}</div><a class="linkcard" style="display:block;margin-top:8px;color:var(--accent);font-weight:600" href="/report/home?tab=log&view=input&month=${start.slice(0, 7)}#d-${start.slice(8)}">予定を入力・修正する ›</a></div>`;
+  return `<details class="rec"><summary><span><b>来週の予定の確認</b> <span class="sub">${shortDate(start)}〜${shortDate(shiftDate(start, 6))}</span></span><span>${open ? `未確認${open}日` : "確認済み"}</span></summary><div class="card recbody">${rows.map((r) => `<div class="wrow"><b>${WEEKDAYS[r.weekday]} ${shortDate(r.date)}</b><span>${escapeHtml(r.text)}${r.confirmed ? "" : ` <span class="sub">（基本の予定のまま）</span>`}</span></div>`).join("")}<div class="sub" style="margin-top:6px">${open ? `${open}日は、基本の予定のままです。抜けている予定がないか、確認してください。` : "すべての日に、予定が入っています。"}</div><a class="linkcard" style="display:block;margin-top:8px;color:var(--accent);font-weight:600" href="/report/home?tab=log&view=input&month=${start.slice(0, 7)}#d-${start.slice(8)}">予定を入力・修正する ›</a></div></details>`;
 }
 
 /** After 30 days without a backup file (or never): a reminder at the bottom of the home screen. */
@@ -727,7 +736,7 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 function tabHome(d: Data, query: URLSearchParams): string {
   const sug = suggestToday(d, query); // first: it decides the recommended workouts the coach card shows
   const sel = chosenDate(d, query);
-  const strip = weekStrip(d, sel);
+  const strip = weekStrip(d, sel, query.get("from"));
   const hc = d.homeCal;
   const dayCard = hc
     ? planCard(dayView(hc.months[sel.slice(0, 7)] ?? {}, hc.routine, sel, hc.recurring), plannedText(d, sel), `<a class="sub" style="color:var(--accent)" href="/report/home?tab=log&view=cal&month=${sel.slice(0, 7)}&date=${sel}">予定を編集 ›</a>`)
@@ -741,10 +750,10 @@ function tabHome(d: Data, query: URLSearchParams): string {
     return `${strip}<h2>${label}</h2>${dayCard}<div class="card sub">おすすめのメニューは、その日の朝の回復の状態から決まります。予定を入れると、トレーニングは、予定のない時間帯に組まれます。</div>`;
   }
   return `${strip}
-<h2>今日（${label}）</h2>${dayCard}${nextWeekCard(d)}
-<h2>今日のおすすめメニュー</h2>${sug}
+<h2>今日（${label}）</h2>${dayCard}
 <h2>今日の調子</h2><div class="card" style="padding-top:8px;padding-bottom:8px"><div class="sub" style="font-size:11px;margin:0 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
 <div class="cc"><div class="card ccl">${conditionCard(d.condition, 2)}</div>${coachCard(d)}</div>
+<h2>今日のおすすめメニュー</h2>${sug}${nextWeekCard(d)}
 ${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
@@ -1074,14 +1083,13 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
   }
 }
 
-export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png", "/report/backup", "/report/backup/file"];
+export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png", "/report/splash.png", "/report/backup", "/report/backup/file"];
 
 function backupPage(last: string | null, auto: string | null, msg: string): string {
   return `<a class="back" href="/report/home?tab=settings">‹ 設定</a>
 ${msg ? `<div class="card"><b>${escapeHtml(msg)}</b></div>` : ""}
 <div class="sub">設定（目標、部位の目標、種目の設定、予定、コーチの提案など）と、記録（ワークアウト、体組成）を、1つのファイルにします。パスワードや各サービスの鍵は、含みません。</div>
-<h2>自動のバックアップ</h2><div class="card"><div>7日ごとの夜22時以降に、Telegramのチャットへ、バックアップのファイルを自動で送ります。毎回、同じメッセージのファイルを入れ替えるので、チャットには1つだけ残ります。</div><div class="sub" style="margin-top:6px">前回：${auto ? escapeHtml(auto) : "まだありません"}</div><form method="post" action="/report/backup"><input type="hidden" name="send" value="1"><button type="submit">いますぐ、Telegramに送る</button></form></div>
-<h2>手動で書き出す</h2><a class="card linkcard" href="/report/backup/file" download="health-backup.json"><b>バックアップのファイルを書き出す</b><span class="sub">最後の書き出し：${last ? escapeHtml(last) : "まだありません"}</span></a>
+<h2>自動のバックアップ</h2><div class="card"><div>7日ごとの夜22時以降に、Telegramのチャットへ、バックアップのファイルを自動で送ります。毎回、同じメッセージのファイルを入れ替えるので、チャットには1つだけ残ります。</div><div class="sub" style="margin-top:6px">前回：${auto ? escapeHtml(auto) : "まだありません"}（ボタンで送った日も、ここに記録されます）</div><form method="post" action="/report/backup"><input type="hidden" name="send" value="1"><button type="submit">いますぐ、Telegramに送る</button></form></div>
 <h2>戻す</h2><div class="card"><div class="sub" style="margin-bottom:6px">Telegramに届いたファイルなどを選ぶと、その内容で上書きします（ファイルに無い項目は、そのままです）。</div><form method="post" action="/report/backup" enctype="multipart/form-data"><input type="file" name="file" accept=".json,application/json"><button type="submit">このファイルで復元する</button></form></div>`;
 }
 
@@ -1127,6 +1135,11 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       { headers: { "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=86400" } },
     );
   }
+  if (path === "/report/splash.png") {
+    const b64 = SPLASH[url.searchParams.get("s") ?? ""];
+    if (!b64) return new Response("not found", { status: 404 });
+    return new Response(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800" } });
+  }
   if (path === "/report/home-icon.png") {
     const bytes = Uint8Array.from(atob(ICON_BASE64), (c) => c.charCodeAt(0));
     return new Response(bytes, { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800" } });
@@ -1162,8 +1175,9 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (!["log", "analysis", "plan", "body", "coach", "settings"].includes(tabName)) {
       const dq = url.searchParams.get("date");
       const sel = isDate(dq) ? dq : data.today;
+      const stripList = stripDays(data.today, url.searchParams.get("from"), sel);
       const nextMon = nextMondayAfter(data.today);
-      data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), sel, ...Array.from({ length: 7 }, (_, i) => shiftDate(nextMon, i))]), routine: await loadRoutine(kv), recurring: await loadRecurring(kv) };
+      data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), ...stripList, sel, ...Array.from({ length: 7 }, (_, i) => shiftDate(nextMon, i))]), routine: await loadRoutine(kv), recurring: await loadRecurring(kv) };
       data.backupLast = await lastBackup(kv);
     }
     const { title, body, tab } = renderTab(data, url.searchParams);
