@@ -18,8 +18,9 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
-import { dayView, effectiveWeek, isDate, loadMonthsFor, type CalMonth } from "./calendar";
-import { calendarHtml, inputHtml, loadCalView, planCard, saveDayForm, saveMonthForm, type CalView } from "./calendar-view";
+import { dayView, describeDay, effectiveWeek, isDate, loadMonthsFor, loadRecurring, weekDigestOf, type CalMonth, type Recurring } from "./calendar";
+import { buildBackup, lastBackup, restoreBackup } from "./backup";
+import { calendarHtml, inputHtml, loadCalView, planCard, saveDayForm, saveMonthForm, saveRecurringForm, type CalView } from "./calendar-view";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
 import { weeklySessions } from "./auto-suggest";
@@ -114,7 +115,9 @@ export interface Data {
   /** The month shown in the records tab (loaded only for that tab). */
   cal?: CalView | null;
   /** The plans of the week shown on the home screen (loaded only for that tab). */
-  homeCal?: { months: Record<string, CalMonth>; routine: Record<string, ("am" | "pm" | "eve")[]> };
+  homeCal?: { months: Record<string, CalMonth>; routine: Record<string, ("am" | "pm" | "eve")[]>; recurring: Recurring[] };
+  /** The day of the last backup file written (null = never). */
+  backupLast?: string | null;
   /** Questions about exercises waiting for an answer (rest-pause, machine limit, end of a weight hold). */
   questions: Question[];
   /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
@@ -552,6 +555,14 @@ function chosenDate(d: Data, query: URLSearchParams): string {
   return isDate(q) ? q : d.today;
 }
 
+/** This week's number of training days against the weekly aim, as filled dots (the week shown on the strip). */
+function weekCount(d: Data, days: string[]): string {
+  const aim = Math.max(1, Math.min(7, d.mid.state?.sessionsPerWeek ?? d.goals.long?.sessionsPerWeek ?? 4));
+  const done = days.filter((day) => d.split.some((w) => w.date === day && setCount(w) > 0)).length;
+  const dots = Array.from({ length: Math.max(aim, done) }, (_, i) => `<i class="${i < done ? "f" : ""}"></i>`).join("");
+  return `<div class="wc"><span>この週のトレーニング <b>${done}</b>/${aim}日${done >= aim ? "　達成！" : ""}</span><span class="dots">${dots}</span></div>`;
+}
+
 function weekStrip(d: Data, sel: string): string {
   const days = sundayWeek(sel);
   const min = query_min(d);
@@ -561,11 +572,30 @@ function weekStrip(d: Data, sel: string): string {
       return `<a href="/report/home?tab=home&date=${day}${min}" class="sd${day === d.today ? " today" : ""}${day === sel ? " sel" : ""}${trained ? " on" : ""}"><span>${weekdayOf(day)}</span><b>${Number(day.slice(8))}</b><i></i></a>`;
     })
     .join("");
-  return `<div class="strip">${cells}</div><div class="wk"><a href="/report/home?tab=home&date=${shiftDate(sel, -7)}${min}">‹ 前の週</a>${sel !== d.today ? `<a href="/report/home?tab=home${min}">今日へ</a>` : "<span></span>"}<a href="/report/home?tab=home&date=${shiftDate(sel, 7)}${min}">次の週 ›</a></div>`;
+  return `${weekCount(d, days)}<div class="strip">${cells}</div><div class="wk"><a href="/report/home?tab=home&date=${shiftDate(sel, -7)}${min}">‹ 前の週</a>${sel !== d.today ? `<a href="/report/home?tab=home${min}">今日へ</a>` : "<span></span>"}<a href="/report/home?tab=home&date=${shiftDate(sel, 7)}${min}">次の週 ›</a></div>`;
 }
 const query_min = (d: Data): string => (d.suggestedMinutes && d.suggestedMinutes !== 60 ? `&min=${d.suggestedMinutes}` : "");
 
 /** The rough training plan of a day (only for the days of next week, which the planner covers). */
+/** Friday to Sunday: next week's plans for a check, with the days that only have the usual week marked. */
+function nextWeekCard(d: Data): string {
+  const wd = new Date(`${d.today}T00:00:00Z`).getUTCDay();
+  const hc = d.homeCal;
+  if (!hc || ![5, 6, 0].includes(wd)) return "";
+  const start = nextMondayAfter(d.today);
+  const rows = weekDigestOf(start, hc.months, hc.routine, hc.recurring);
+  const open = rows.filter((r) => !r.confirmed).length;
+  return `<h2>来週の予定の確認（${shortDate(start)}〜${shortDate(shiftDate(start, 6))}）</h2><div class="card">${rows.map((r) => `<div class="wrow"><b>${WEEKDAYS[r.weekday]} ${shortDate(r.date)}</b><span>${escapeHtml(r.text)}${r.confirmed ? "" : ` <span class="sub">（基本の予定のまま）</span>`}</span></div>`).join("")}<div class="sub" style="margin-top:6px">${open ? `${open}日は、基本の予定のままです。抜けている予定がないか、確認してください。` : "すべての日に、予定が入っています。"}</div><a class="linkcard" style="display:block;margin-top:8px;color:var(--accent);font-weight:600" href="/report/home?tab=log&view=input&month=${start.slice(0, 7)}#d-${start.slice(8)}">予定を入力・修正する ›</a></div>`;
+}
+
+/** After 30 days without a backup file (or never): a reminder at the bottom of the home screen. */
+function backupNudge(d: Data): string {
+  if (d.backupLast === undefined) return "";
+  const days = d.backupLast ? Math.round((Date.parse(`${d.today}T00:00:00Z`) - Date.parse(`${d.backupLast}T00:00:00Z`)) / 86400000) : null;
+  if (days !== null && days < 30) return "";
+  return `<a class="card warn linkcard" href="/report/backup"><b>バックアップを書き出していません</b><span class="sub">${days === null ? "設定や記録を、ファイルに保存しておくと安心です。" : `最後の書き出しから${days}日たっています。`}（タップして開く）</span></a>`;
+}
+
 function plannedText(d: Data, date: string): string {
   const p = d.nextWeek.days.find((x) => x.date === date);
   return p ? `${p.kind === "gym" ? "ジム" : "家"}・${p.groups.map((g) => g.group).join("・")}` : "";
@@ -696,7 +726,7 @@ function tabHome(d: Data, query: URLSearchParams): string {
   const strip = weekStrip(d, sel);
   const hc = d.homeCal;
   const dayCard = hc
-    ? planCard(dayView(hc.months[sel.slice(0, 7)] ?? {}, hc.routine, sel), plannedText(d, sel), `<a class="sub" style="color:var(--accent)" href="/report/home?tab=log&view=cal&month=${sel.slice(0, 7)}&date=${sel}">予定を編集 ›</a>`)
+    ? planCard(dayView(hc.months[sel.slice(0, 7)] ?? {}, hc.routine, sel, hc.recurring), plannedText(d, sel), `<a class="sub" style="color:var(--accent)" href="/report/home?tab=log&view=cal&month=${sel.slice(0, 7)}&date=${sel}">予定を編集 ›</a>`)
     : "";
   const label = `${Number(sel.slice(5, 7))}月${Number(sel.slice(8))}日（${weekdayOf(sel)}）`;
   if (sel < d.today) {
@@ -707,14 +737,14 @@ function tabHome(d: Data, query: URLSearchParams): string {
     return `${strip}<h2>${label}</h2>${dayCard}<div class="card sub">おすすめのメニューは、その日の朝の回復の状態から決まります。予定を入れると、トレーニングは、予定のない時間帯に組まれます。</div>`;
   }
   return `${strip}
-<h2>今日（${label}）</h2>${dayCard}
+<h2>今日（${label}）</h2>${dayCard}${nextWeekCard(d)}
 <h2>今日のおすすめメニュー</h2>${sug}
 <h2>今日の調子</h2><div class="card" style="padding-top:8px;padding-bottom:8px"><div class="sub" style="font-size:11px;margin:0 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
 <div class="cc"><div class="card" style="margin:0;padding:10px">${conditionCard(d.condition, 2)}</div>${coachCard(d)}</div>
 ${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
-<h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
+<h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>${backupNudge(d)}`;
 }
 
 /** The workouts done on one day, with their sets (for the chosen day of the calendar). */
@@ -1009,6 +1039,7 @@ ${group("トレーニングの設定", [
     ["提案", "AIの目標・セット数の提案を、採用する", "/report/suggest"],
   ])}
 ${group("送信と実行", [
+    ["バックアップ", "設定と記録を、ファイルに書き出す・戻す", "/report/backup"],
     ["送信の設定", "朝のまとめ、日報、週報の曜日と時刻", "/report/settings"],
     ["実行", "同期、レポートの作成と送信", "/report/run"],
     ["Telegramの接続", "ボットの接続を、設定し直す", "/telegram/setup"],
@@ -1039,7 +1070,15 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
   }
 }
 
-export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png"];
+export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png", "/report/backup", "/report/backup/file"];
+
+function backupPage(last: string | null, msg: string): string {
+  return `<a class="back" href="/report/home?tab=settings">‹ 設定</a>
+${msg ? `<div class="card"><b>${escapeHtml(msg)}</b></div>` : ""}
+<div class="sub">設定（目標、部位の目標、種目の設定、予定、コーチの提案など）と、記録（ワークアウト、体組成）を、1つのファイルに書き出します。パスワードや各サービスの鍵は、含みません。最後の書き出し：${last ? escapeHtml(last) : "まだありません"}</div>
+<h2>書き出す</h2><a class="card linkcard" href="/report/backup/file" target="_blank" rel="noopener"><b>バックアップのファイルを書き出す</b><span class="sub">ファイルは、iPhoneの「ファイル」アプリなどに保存してください。</span></a>
+<h2>戻す</h2><div class="card"><div class="sub" style="margin-bottom:6px">書き出したファイルを選ぶと、その内容で上書きします（ファイルに無い項目は、そのままです）。</div><form method="post" action="/report/backup" enctype="multipart/form-data"><input type="file" name="file" accept=".json,application/json"><button type="submit">このファイルで復元する</button></form></div>`;
+}
 
 /** The plans whose weight probably needs updating (for the Telegram notice). */
 /** Records and a lighter-week suggestion for the morning notice. */
@@ -1057,6 +1096,19 @@ export async function currentPlanUpdates(kv: KvLike, now: Date): Promise<PlanUpd
   const hidden = await loadHiddenWorkouts(kv);
   const named = stripWarmups(applyAliases(raw, aliases), settings).filter((w) => !hidden.includes(w.name));
   return visibleUpdates(withAdvice(planUpdates(named), adviseExercises(splitMixedWorkouts(named, overrides), settings, today)), await loadPlanAcks(kv));
+}
+
+/** For the morning message: today's plans, and what to train when (the recommended workouts, and the best free time). */
+export async function currentDayBrief(kv: KvLike, now: Date): Promise<string[]> {
+  const d = await gather(kv, now, {});
+  suggestToday(d, new URLSearchParams()); // decides d.suggestedNow
+  const months = await loadMonthsFor(kv, [d.today]);
+  const v = dayView(months[d.today.slice(0, 7)] ?? {}, await loadRoutine(kv), d.today, await loadRecurring(kv));
+  const lines = [`・今日の予定：${describeDay(v)}`];
+  const free = (["eve", "pm", "am"] as const).find((s) => !v.busy.includes(s));
+  const names = d.suggestedNow;
+  if (names.length) lines.push(`・今日のおすすめ：${names.join(" ＋ ")}（約${d.suggestedMinutes}分）${free ? `　${{ eve: "夕方以降", pm: "午後", am: "午前" }[free]}が空いています` : "　今日は予定が詰まっています。短めに"}`);
+  return lines;
 }
 
 /** Handles the app screen, its manifest and its icon. */
@@ -1077,6 +1129,22 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
   const password = env.MCP_ADMIN_PASSWORD;
   if (!password) return shell("未設定", "home", "<p>MCP_ADMIN_PASSWORD が、サーバーに見つかりません。</p>", 503, undefined, false);
 
+  if (path === "/report/backup" || path === "/report/backup/file") {
+    if (!(await sessionValid(request.headers.get("Cookie"), password, now))) return shell("健康管理", "home", loginForm(), 200, undefined, false);
+    const today = jstDate(now);
+    if (path === "/report/backup/file") {
+      const { json } = await buildBackup(kv, today);
+      return new Response(json, { headers: { "Content-Type": "application/json; charset=utf-8", "Content-Disposition": `attachment; filename="health-backup-${today}.json"`, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+    }
+    let msg = "";
+    if (request.method === "POST") {
+      const file = (await request.formData()).get("file");
+      const text = file && typeof file !== "string" ? await (file as Blob).text() : "";
+      msg = text ? (await restoreBackup(kv, text)).message : "ファイルが選ばれていません。";
+    }
+    return shell("バックアップ", "settings", backupPage(await lastBackup(kv), msg), 200);
+  }
+
   const render = async (cookie?: string): Promise<Response> => {
     const data = await gather(kv, now, hooks);
     const tabName = url.searchParams.get("tab") ?? "home";
@@ -1084,7 +1152,9 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (!["log", "analysis", "plan", "body", "coach", "settings"].includes(tabName)) {
       const dq = url.searchParams.get("date");
       const sel = isDate(dq) ? dq : data.today;
-      data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), sel]), routine: await loadRoutine(kv) };
+      const nextMon = nextMondayAfter(data.today);
+      data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), sel, ...Array.from({ length: 7 }, (_, i) => shiftDate(nextMon, i))]), routine: await loadRoutine(kv), recurring: await loadRecurring(kv) };
+      data.backupLast = await lastBackup(kv);
     }
     const { title, body, tab } = renderTab(data, url.searchParams);
     return shell(title, tab, body, 200, cookie, true, { plan: data.updates.length });
@@ -1108,6 +1178,10 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (action === "cal-save") {
       const ym = await saveMonthForm(kv, form);
       return new Response(null, { status: 303, headers: { Location: ym ? `/report/home?tab=log&view=input&month=${ym}&msg=${encodeURIComponent("予定を保存しました。")}` : "/report/home?tab=log", "Cache-Control": "no-store" } });
+    }
+    if (action === "cal-recur-save") {
+      const ym = await saveRecurringForm(kv, form);
+      return new Response(null, { status: 303, headers: { Location: ym ? `/report/home?tab=log&view=input&month=${ym}&msg=${encodeURIComponent("毎週の予定を保存しました。")}` : "/report/home?tab=log", "Cache-Control": "no-store" } });
     }
     if (action === "cal-save-day") {
       const date = await saveDayForm(kv, form);
