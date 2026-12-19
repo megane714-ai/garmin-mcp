@@ -543,9 +543,13 @@ function recoveryList(d: Data): string {
 
 function conditionCard(c: Condition | null, cols = 4): string {
   if (!c) return `<div class="sub">睡眠やBody Batteryのデータを、まだ取得できていません。</div>`;
-  const cell = (label: string, value: string, sub = ""): string => `<div style="text-align:center;line-height:1.25"><span class="sub" style="font-size:11px;display:block">${label}</span><b style="font-size:17px">${value}</b>${sub ? `<span class="sub" style="font-size:11px;display:block">${sub}</span>` : ""}</div>`;
+  const tone = (t: "ok" | "warn" | "bad" | ""): string => (t ? `;color:var(--${t})` : "");
+  const cell = (label: string, value: string, sub = "", t: "ok" | "warn" | "bad" | "" = ""): string => `<div style="text-align:center;line-height:1.25"><span class="sub" style="font-size:11px;display:block">${label}</span><b style="font-size:17px${tone(t)}">${value}</b>${sub ? `<span class="sub" style="font-size:11px;display:block">${sub}</span>` : ""}</div>`;
+  const level = (v: number | null, good: number, fair: number): "ok" | "warn" | "bad" | "" => (v === null ? "" : v >= good ? "ok" : v >= fair ? "warn" : "bad");
+  const bb = c.bodyBatteryWake ?? c.bodyBatteryHigh;
+  const hrvTone = ({ BALANCED: "ok", UNBALANCED: "warn", LOW: "bad", POOR: "bad" } as Record<string, "ok" | "warn" | "bad">)[(c.hrvStatus ?? "").toUpperCase()] ?? "";
   const hrvJa = c.hrvStatus ? ({ BALANCED: "良好", UNBALANCED: "乱れ", LOW: "低い", POOR: "不良" } as Record<string, string>)[c.hrvStatus.toUpperCase()] ?? c.hrvStatus : "";
-  return `<div style="display:grid;grid-template-columns:repeat(${cols},1fr);gap:${cols === 2 ? "10px 4px" : "4px"}">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
+  return `<div style="display:grid;grid-template-columns:repeat(${cols},1fr);gap:${cols === 2 ? "10px 4px" : "4px"}">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "", level(c.sleepHours, 7, 6))}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高", level(bb, 70, 40))}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa, hrvTone)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
 }
 
 /** The seven days (Sunday first) of the week that holds `date`. */
