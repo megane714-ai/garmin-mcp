@@ -50,7 +50,7 @@ import {
 } from "./weekly-report";
 import { applyGoalSuggestions, applyTargetSuggestions, dismissSuggestion, loadSuggestions, resetShortGoal, unclassifiedDetails, unclassifiedExercises } from "./auto-suggest";
 import { japanTime } from "./report-settings";
-import { currentInsights, currentPlanUpdates } from "./home";
+import { currentDayBrief, currentInsights, currentPlanUpdates } from "./home";
 import { describeRecord } from "./insights";
 import { applyAnswer, describeQuestion, exerciseState, HOLD_DAYS, pendingQuestions, questionFor } from "./questions";
 import { describePlanUpdate, planUpdateKey, planUpdateValue } from "./plan-updates";
@@ -556,6 +556,11 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
     if (fresh.length) lines.push(`・ワークアウトの重量更新：${fresh.length}件\n${fresh.slice(0, 4).map(describePlanUpdate).join("\n")}${fresh.length > 4 ? `\n　ほか${fresh.length - 4}件` : ""}`);
     if (newRecords.length) lines.push(`・自己ベスト更新：${newRecords.length}種目\n${newRecords.slice(0, 3).map(describeRecord).join("\n")}`);
     if (deloadDue && insights.deload.message) lines.push(`・軽い週の提案：詳しくはホームで`);
+    try {
+      lines.push(`\n${(await currentDayBrief(kv, now)).join("\n")}`);
+    } catch {
+      // the notice goes without the day's plans
+    }
     const brief = await kv.get(`coach:brief:${today}`);
     if (brief) lines.push(`\n今日の一言：${brief}`);
     await send(ctx, lines.join("\n"), origin ? { inline_keyboard: [[{ text: "ホームを開く", url: `${origin}/report/home` }]] } : undefined);
