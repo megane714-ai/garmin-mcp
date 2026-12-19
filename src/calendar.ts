@@ -7,7 +7,7 @@
  *   items free memos (up to 5 a day), each with an optional time range
  * The planner reads the week through `weekFromCalendar`, so the calendar, the usual week and the Telegram buttons stay one source of truth.
  */
-import { cleanBusy, loadRoutine, savePlanWeek, shiftDate, SLOTS, type BusyMap, type PlanWeek, type Slot } from "./weekly-report";
+import { cleanBusy, loadRoutine, savePlanWeek, shiftDate, SLOT_LABEL, SLOTS, type BusyMap, type PlanWeek, type Slot } from "./weekly-report";
 import type { KvLike } from "./weekly-report";
 
 export const MAX_ITEMS_PER_DAY = 5;
@@ -102,23 +102,81 @@ export function slotsOfRange(from: string, to: string): Slot[] {
   return out;
 }
 
+/** A weekly memo ("every Wednesday 19:00-20:00 ..."). `skip` lists the dates it is left out. */
+export interface Recurring {
+  id: string;
+  weekday: number;
+  from: string;
+  to: string;
+  text: string;
+  skip: string[];
+}
+
+const REC_KEY = "cal:recurring";
+export const MAX_RECURRING = 12;
+
+export function cleanRecurring(value: unknown): Recurring[] {
+  if (!Array.isArray(value)) return [];
+  const out: Recurring[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const r = raw as Record<string, unknown>;
+    const text = typeof r.text === "string" ? r.text.trim().slice(0, 40) : "";
+    const weekday = Number(r.weekday);
+    if (!text || !Number.isInteger(weekday) || weekday < 0 || weekday > 6) continue;
+    const from = typeof r.from === "string" && TIME.test(r.from) ? r.from : "";
+    let to = typeof r.to === "string" && TIME.test(r.to) ? r.to : "";
+    if (!from || to <= from) to = "";
+    const id = typeof r.id === "string" && /^[\w-]{1,20}$/.test(r.id) ? r.id : `r${out.length}${Math.abs(text.length * 7919) % 1000}`;
+    const skip = Array.isArray(r.skip) ? (r.skip as unknown[]).filter(isDate).slice(-60) : [];
+    out.push({ id, weekday, from, to, text, skip });
+    if (out.length >= MAX_RECURRING) break;
+  }
+  return out;
+}
+
+export async function loadRecurring(kv: KvLike): Promise<Recurring[]> {
+  try {
+    return cleanRecurring(JSON.parse((await kv.get(REC_KEY)) ?? "[]"));
+  } catch {
+    return [];
+  }
+}
+
+export async function saveRecurring(kv: KvLike, list: Recurring[]): Promise<void> {
+  await kv.put(REC_KEY, JSON.stringify(cleanRecurring(list)));
+}
+
+/** The weekly memos that fall on a date (left-out dates removed). */
+export function recurringOn(list: Recurring[], date: string): Recurring[] {
+  const wd = weekdayOfDate(date);
+  return list.filter((r) => r.weekday === wd && !r.skip.includes(date));
+}
+
 export interface DayView {
   date: string;
+  /** Slots with something planned: the day's own choice (or the usual week), plus the slots of weekly memos with a time. */
   busy: Slot[];
   gym: boolean;
   items: CalItem[];
+  /** Weekly memos of that day. */
+  recurring: Recurring[];
   /** True when the day has its own entry (not just the usual week). */
   own: boolean;
 }
 
-/** What a day looks like: its own entry, or the usual week for that weekday. */
-export function dayView(month: CalMonth, routine: BusyMap, date: string): DayView {
+/** What a day looks like: its own entry, or the usual week for that weekday, plus the weekly memos. */
+export function dayView(month: CalMonth, routine: BusyMap, date: string, recurring: Recurring[] = []): DayView {
   const e = month[date];
+  const rec = recurringOn(recurring, date);
+  const base = e?.busy ?? routine[String(weekdayOfDate(date))] ?? [];
+  const extra = rec.flatMap((r) => slotsOfRange(r.from, r.to));
   return {
     date,
-    busy: e?.busy ?? routine[String(weekdayOfDate(date))] ?? [],
+    busy: extra.length ? SLOTS.filter((s) => base.includes(s) || extra.includes(s)) : base,
     gym: e?.gym === true,
     items: e?.items ?? [],
+    recurring: rec,
     own: !!e,
   };
 }
@@ -137,12 +195,14 @@ export async function loadMonthsFor(kv: KvLike, dates: string[]): Promise<Record
 export async function weekFromCalendar(kv: KvLike, weekStart: string, routine?: BusyMap): Promise<PlanWeek | null> {
   const dates = Array.from({ length: 7 }, (_, i) => shiftDate(weekStart, i));
   const months = await loadMonthsFor(kv, dates);
-  if (!dates.some((d) => months[d.slice(0, 7)]?.[d] !== undefined)) return null;
+  const recurring = await loadRecurring(kv);
+  const timed = recurring.some((r) => slotsOfRange(r.from, r.to).length > 0);
+  if (!timed && !dates.some((d) => months[d.slice(0, 7)]?.[d] !== undefined)) return null;
   const base = routine ?? (await loadRoutine(kv));
   const busy: Record<string, Slot[]> = {};
   const gymDays: number[] = [];
   for (const date of dates) {
-    const v = dayView(months[date.slice(0, 7)] ?? {}, base, date);
+    const v = dayView(months[date.slice(0, 7)] ?? {}, base, date, recurring);
     const wd = weekdayOfDate(date);
     busy[String(wd)] = v.busy;
     if (v.gym) gymDays.push(wd);
@@ -175,6 +235,37 @@ export async function effectiveWeek(kv: KvLike, weekStart: string, fallback: Pla
   const fromCalendar = await weekFromCalendar(kv, weekStart);
   if (fromCalendar) return fromCalendar;
   return fallback && fallback.weekStart === weekStart ? fallback : null;
+}
+
+/** A day in one line: "午前・午後 ／ ジム候補 ／ 18:30 夕食会". */
+export function describeDay(v: DayView): string {
+  const parts: string[] = [v.busy.length ? v.busy.map((s) => SLOT_LABEL[s]).join("・") : "予定なし"];
+  if (v.gym) parts.push("ジム候補");
+  for (const it of v.items) parts.push(`${it.from ? `${it.from} ` : ""}${it.text}`);
+  for (const r of v.recurring) parts.push(`${r.from ? `${r.from} ` : ""}${r.text}（毎週）`);
+  return parts.join(" ／ ");
+}
+
+export interface WeekDigestDay {
+  date: string;
+  weekday: number;
+  text: string;
+  /** False when the day only has the usual week (nothing was entered for it). */
+  confirmed: boolean;
+}
+
+/** The seven days from `weekStart`, for the "check next week's plans" card and message. */
+export function weekDigestOf(weekStart: string, months: Record<string, CalMonth>, routine: BusyMap, recurring: Recurring[]): WeekDigestDay[] {
+  return Array.from({ length: 7 }, (_, i) => {
+    const date = shiftDate(weekStart, i);
+    const v = dayView(months[date.slice(0, 7)] ?? {}, routine, date, recurring);
+    return { date, weekday: weekdayOfDate(date), text: describeDay(v), confirmed: v.own || v.items.length > 0 || v.recurring.length > 0 };
+  });
+}
+
+export async function weekDigest(kv: KvLike, weekStart: string): Promise<WeekDigestDay[]> {
+  const dates = Array.from({ length: 7 }, (_, i) => shiftDate(weekStart, i));
+  return weekDigestOf(weekStart, await loadMonthsFor(kv, dates), await loadRoutine(kv), await loadRecurring(kv));
 }
 
 // ---- END OF calendar.ts ----
