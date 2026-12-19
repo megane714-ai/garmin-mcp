@@ -18,6 +18,8 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
+import { effectiveWeek } from "./calendar";
+import { calendarHtml, inputHtml, loadCalView, saveMonthForm, type CalView } from "./calendar-view";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
 import { weeklySessions } from "./auto-suggest";
@@ -52,6 +54,7 @@ import {
   loadPlanWeek,
   loadRoutine,
   loadWorkouts,
+  nextMondayAfter,
   shiftDate,
   splitMixedWorkouts,
   type ExerciseAdvice,
@@ -108,6 +111,8 @@ export interface Data {
   holds: { exercise: string; until: string }[];
   /** Weekdays declared for the gym this week (0 = Sunday), or null. */
   gymDays: number[] | null;
+  /** The month shown in the records tab (loaded only for that tab). */
+  cal?: CalView | null;
   /** Questions about exercises waiting for an answer (rest-pause, machine limit, end of a weight hold). */
   questions: Question[];
   /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
@@ -257,7 +262,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     condition,
     recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides),
     progress: groupProgress(split.filter((w) => w.date >= weekStart), targets),
-    nextWeek: buildNextWeekPlan(today, planWeek, routine, targets, placement, split),
+    nextWeek: buildNextWeekPlan(today, await effectiveWeek(kv, nextMondayAfter(today), planWeek), routine, targets, placement, split),
     body: body.slice(-12),
     goals,
     questions: await pendingQuestions(kv, today),
@@ -284,7 +289,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
       chat: (await loadChat(kv)).slice(-8),
       place: await loadPlace(kv),
     },
-    gymDays: planWeek && planWeek.weekStart === weekStart ? planWeek.gymDays : null,
+    gymDays: (await effectiveWeek(kv, weekStart, planWeek))?.gymDays ?? null,
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
   // the middle goal: a checkpoint on the way to the long goal, made in code when there is none (or only the old text-only one), and judged on the real numbers
@@ -673,55 +678,40 @@ ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
 }
 
-function tabLog(d: Data, query: URLSearchParams): string {
-  const date = query.get("date");
-  const view = query.get("view") === "plan" ? "plan" : "date";
-  const toggle = `<div class="seg"><a class="${view === "date" ? "on" : ""}" href="/report/home?tab=log">日付別</a><a class="${view === "plan" ? "on" : ""}" href="/report/home?tab=log&view=plan">ワークアウト別</a></div>`;
-  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    const day = d.named.filter((w) => w.date === date);
-    const blocks = day
-      .map(
-        (w) =>
-          `<h2>${escapeHtml(w.name)}${w.source === "manual" ? "（手入力）" : ""}</h2>${w.exercises
-            .filter((e) => e.sets.some((s) => typeof s.reps === "number" && s.reps > 0))
-            .map((e) => `<div class="ex solo"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${escapeHtml(groupOfExercise(e.exercise, e.category))}</span></div><div class="sets">${escapeHtml(describeSets(e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0)))}</div></div>`)
-            .join("")}`,
-      )
-      .join("");
-    return `<a class="back" href="/report/home?tab=log">‹ 履歴に戻る</a><h1>${shortDate(date)}（${weekdayOf(date)}）</h1>${blocks || `<div class="card sub">この日の記録はありません。</div>`}`;
-  }
-  if (view === "plan") {
-    const cards = groupByPlan(d.named)
-      .slice(0, 12)
-      .map(({ plan, sessions }, i) => {
-        const latest = sessions[0]!;
-        const before = sessions[1];
-        const stale = d.updates.filter((u) => u.plan === plan);
-        const rows = latest.exercises
+/** The workouts done on one day, with their sets (for the chosen day of the calendar). */
+function dayWorkoutBlocks(d: Data, date: string): string {
+  return d.named
+    .filter((w) => w.date === date)
+    .map(
+      (w) =>
+        `<h3>${escapeHtml(w.name)}${w.source === "manual" ? "（手入力）" : ""}</h3>${w.exercises
           .filter((e) => e.sets.some((s) => typeof s.reps === "number" && s.reps > 0))
-          .map((e) => {
-            const history = sessions.map((w) => workingKg(w.exercises.find((x) => x.exercise === e.exercise)?.sets ?? [])).filter((v): v is number => v !== null).reverse().slice(-8);
-            const prevKg = before ? workingKg(before.exercises.find((x) => x.exercise === e.exercise)?.sets ?? []) : null;
-            const nowKg = workingKg(e.sets);
-            const change = prevKg !== null && nowKg !== null && nowKg !== prevKg ? `${nowKg > prevKg ? "▲" : "▼"}${kgText(Math.abs(nowKg - prevKg))}` : prevKg !== null && nowKg !== null ? "＝" : "";
-            return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${change.startsWith("▲") ? "up-t" : change.startsWith("▼") ? "dn-t" : "sub"}">${escapeHtml(change)} ${spark(history)}</span></div><div class="sets">${escapeHtml(describeSets(e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0)))}</div><div class="chips">${adviceChip(d.advice.find((a) => a.exercise === e.exercise))}${stale.some((u) => u.exercise === e.exercise) ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div></div>`;
-          })
-          .join("");
-        return `<details${i === 0 ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${stale.length ? `・<b class="warn-t">更新${stale.length}</b>` : ""}</span></summary>${rows}</details>`;
-      })
-      .join("");
-    return `${toggle}${cards || `<div class="card sub">記録がありません。</div>`}`;
-  }
-  const dates = [...new Set(d.split.filter((w) => setCount(w) > 0).map((w) => w.date))].sort().reverse().slice(0, 45);
-  const list = dates
-    .map((day) => {
-      const ws = d.split.filter((w) => w.date === day);
-      const sets = ws.reduce((n, w) => n + setCount(w), 0);
-      const vol = ws.reduce((n, w) => n + volumeOf(w), 0);
-      return `<a class="card linkcard" href="/report/home?tab=log&date=${day}"><div class="top"><b>${shortDate(day)}（${weekdayOf(day)}）</b><span class="sub">${sets}セット・${Math.round(vol).toLocaleString("ja-JP")}kg</span></div><div class="chips">${[...new Set(ws.map((w) => w.name))].map((n) => `<span class="chip gray">${escapeHtml(n)}</span>`).join("")}</div></a>`;
-    })
+          .map((e) => `<div class="ex solo"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${escapeHtml(groupOfExercise(e.exercise, e.category))}</span></div><div class="sets">${escapeHtml(describeSets(e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0)))}</div></div>`)
+          .join("")}`,
+    )
     .join("");
-  return `${toggle}${list || `<div class="card sub">記録がありません。</div>`}`;
+}
+
+function tabLog(d: Data): string {
+  const cv = d.cal;
+  if (!cv) return "";
+  const done = new Map<string, string[]>();
+  for (const w of d.named) {
+    if (!w.exercises.some((e) => e.sets.some((s) => typeof s.reps === "number" && s.reps > 0))) continue;
+    const names = done.get(w.date) ?? [];
+    if (!names.includes(w.name)) names.push(w.name);
+    done.set(w.date, names);
+  }
+  if (cv.view === "input") return inputHtml(cv, { today: d.today });
+  return calendarHtml(cv, {
+    today: d.today,
+    done,
+    detail: (date) => dayWorkoutBlocks(d, date),
+    planned: (date) => {
+      const p = d.nextWeek.days.find((x) => x.date === date);
+      return p ? `${p.kind === "gym" ? "ジム" : "家"}・${p.groups.map((g) => g.group).join("・")}` : "";
+    },
+  });
 }
 
 type Range = "1w" | "1m" | "3m" | "6m";
@@ -978,7 +968,7 @@ ${group("トレーニングの設定", [
     ["部位の目標", "部位ごとの週のセット数と、回数", "/report/targets"],
     ["種目の設定", "レストポーズ、回数の幅、マシンの上限、重量の据え置き", "/report/exercises"],
     ["種目名の対応", "時計の種目名と、実際にやった種目が違うとき（似た種目で登録している場合）", "/report/exercises#subs"],
-    ["来週の予定", "忙しい時間帯、ジムの日、いつもの予定", "/report/plan"],
+    ["基本の予定", "曜日ごとの、いつもの忙しい時間帯（日々の予定は、記録・予定タブで）", "/report/plan"],
     ["目標", "長期・中期・短期の目標", "/report/goals"],
     ["提案", "AIの目標・セット数の提案を、採用する", "/report/suggest"],
   ])}
@@ -997,7 +987,7 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
   const tab = query.get("tab") ?? "home";
   switch (tab) {
     case "log":
-      return { title: "記録", body: tabLog(d, query), tab };
+      return { title: "記録・予定", body: tabLog(d), tab };
     case "analysis":
       return { title: "分析", body: tabAnalysis(d, query), tab };
     case "plan":
@@ -1053,6 +1043,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
 
   const render = async (cookie?: string): Promise<Response> => {
     const data = await gather(kv, now, hooks);
+    if (url.searchParams.get("tab") === "log") data.cal = await loadCalView(kv, url.searchParams, data.today);
     const { title, body, tab } = renderTab(data, url.searchParams);
     return shell(title, tab, body, 200, cookie, true, { plan: data.updates.length });
   };
@@ -1072,6 +1063,10 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       return new Response(null, { status: 303, headers: { Location: "/report/home?tab=home", "Cache-Control": "no-store" } });
     }
     const action = String(form.get("action") ?? "");
+    if (action === "cal-save") {
+      const ym = await saveMonthForm(kv, form);
+      return new Response(null, { status: 303, headers: { Location: ym ? `/report/home?tab=log&view=input&month=${ym}&msg=${encodeURIComponent("予定を保存しました。")}` : "/report/home?tab=log", "Cache-Control": "no-store" } });
+    }
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
     if (action === "plan-ack") {
       const mode = String(form.get("mode") ?? "") as AckMode;
