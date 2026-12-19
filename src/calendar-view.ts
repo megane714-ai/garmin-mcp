@@ -3,7 +3,7 @@
  * and the input screen (per day: 午前 / 午後 / 夕方以降 / ジム候補, and up to 5 memos with a time range).
  */
 import { escapeHtml } from "./app-frame";
-import { dayView, daysInMonth, isDate, loadMonth, MAX_ITEMS_PER_DAY, saveMonth, shiftMonth, slotsOfRange, type CalDay, type CalItem, type CalMonth } from "./calendar";
+import { dayView, daysInMonth, type DayView, isDate, loadMonth, MAX_ITEMS_PER_DAY, saveMonth, shiftMonth, slotsOfRange, type CalDay, type CalItem, type CalMonth } from "./calendar";
 import { loadRoutine, SLOT_LABEL, SLOTS, type BusyMap, type KvLike, type Slot } from "./weekly-report";
 
 export interface CalView {
@@ -63,6 +63,11 @@ function itemLine(it: CalItem): string {
   return `<div class="sub" style="color:var(--ink)">${escapeHtml(time)}${escapeHtml(it.text)}</div>`;
 }
 
+/** A day's plans as a card: time slots, gym candidate, memos, and the rough training plan. */
+export function planCard(v: DayView, planned: string, link: string, extra = ""): string {
+  return `<div class="card"><div class="top" style="display:flex;justify-content:space-between;align-items:center"><b>予定</b>${link}</div><div class="chips">${SLOTS.map((s) => pill(s, v.busy.includes(s))).join("")}${pill("gym", v.gym)}</div>${v.items.length ? `<div style="margin-top:8px">${v.items.map(itemLine).join("")}</div>` : ""}${planned ? `<div class="sub" style="margin-top:8px">トレーニングの目安：${escapeHtml(planned)}</div>` : ""}${extra}</div>`;
+}
+
 export function calendarHtml(cv: CalView, ctx: CalContext): string {
   const total = daysInMonth(cv.ym);
   const first = `${cv.ym}-01`;
@@ -88,7 +93,7 @@ export function calendarHtml(cv: CalView, ctx: CalContext): string {
   let detail = `<div class="card sub">日付をタップすると、その日の予定と記録が表示されます。</div>`;
   if (cv.date) {
     const v = dayView(cv.month, cv.routine, cv.date);
-    const plan = `<div class="card"><div class="top" style="display:flex;justify-content:space-between;align-items:center"><b>予定</b><a class="sub" style="color:var(--accent)" href="${href("input", cv.ym)}#d-${cv.date.slice(8)}">月で入力 ›</a></div><div class="chips">${SLOTS.map((s) => pill(s, v.busy.includes(s))).join("")}${pill("gym", v.gym)}</div>${v.items.length ? `<div style="margin-top:8px">${v.items.map(itemLine).join("")}</div>` : ""}${ctx.planned(cv.date) ? `<div class="sub" style="margin-top:8px">トレーニングの目安：${escapeHtml(ctx.planned(cv.date))}</div>` : ""}${dayEditForm(cv, cv.date)}</div>`;
+    const plan = planCard(v, ctx.planned(cv.date), `<a class="sub" style="color:var(--accent)" href="${href("input", cv.ym)}#d-${cv.date.slice(8)}">月で入力 ›</a>`, dayEditForm(cv, cv.date));
     const work = ctx.detail(cv.date);
     detail = `<h2>${Number(cv.date.slice(5, 7))}月${Number(cv.date.slice(8))}日（${WD[dow(cv.date)]}）</h2>${plan}${work || `<div class="card sub">この日のワークアウトの記録はありません。</div>`}`;
   }
@@ -127,16 +132,16 @@ function dayEditForm(cv: CalView, date: string): string {
   return `<details class="mini"><summary>この日の予定を、編集・追加・削除する</summary><form method="post" action="/report/home"><div class="dayin"><button type="submit" class="hid" tabindex="-1" aria-hidden="true">保存</button><input type="hidden" name="action" value="cal-save-day"><input type="hidden" name="date" value="${date}">${dayEditor(cv, date)}<div class="savebar" style="position:static;padding:8px 0 0"><button type="submit">この日を保存する</button></div></div></form></details>`;
 }
 
-const hourSelect = (name: string, key: string, value: string): string =>
-  `<select name="${name}" data-k="${key}" aria-label="時"><option value="">--</option>${Array.from({ length: 24 }, (_, h) => `<option value="${h}"${value !== "" && Number(value.slice(0, 2)) === h ? " selected" : ""}>${h}時</option>`).join("")}</select>`;
-const minuteSelect = (name: string, key: string, value: string): string => {
-  const cur = value ? Math.floor(Number(value.slice(3)) / 5) * 5 : 0;
-  return `<select name="${name}" data-k="${key}" aria-label="分">${Array.from({ length: 12 }, (_, i) => i * 5).map((m) => `<option value="${String(m).padStart(2, "0")}"${m === cur ? " selected" : ""}>${String(m).padStart(2, "0")}分</option>`).join("")}</select>`;
-};
+/** A time as a button that opens the wheel; the value lives in two hidden fields (hour, minute), "--:--" when empty. */
+function timeField(n: string, kind: "f" | "e", value: string): string {
+  const h = value ? String(Number(value.slice(0, 2))) : "";
+  const m = value ? String(Math.floor(Number(value.slice(3)) / 5) * 5).padStart(2, "0") : "00";
+  return `<span class="tm"><button type="button" class="tbtn" data-t="${kind}" aria-label="${kind === "f" ? "開始" : "終了"}時刻">${value ? `${h.padStart(2, "0")}:${m}` : "--:--"}</button><input type="hidden" name="${n}_${kind}h" data-k="${kind}h" value="${h}"><input type="hidden" name="${n}_${kind}m" data-k="${kind}m" value="${m}"></span>`;
+}
 
 function itemRow(dd: string, k: number, it: CalItem, deletable: boolean): string {
   const n = `it_${dd}_${k}`;
-  return `<div class="it"><span class="tm">${hourSelect(`${n}_fh`, "fh", it.from)}${minuteSelect(`${n}_fm`, "fm", it.from)}</span><span>〜</span><span class="tm">${hourSelect(`${n}_eh`, "eh", it.to)}${minuteSelect(`${n}_em`, "em", it.to)}</span><span class="tx"><input type="text" name="${n}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容">${deletable ? `<button type="submit" name="del" value="${dd}_${k}" class="xbtn" formnovalidate>削除</button>` : ""}</span></div>`;
+  return `<div class="it">${timeField(n, "f", it.from)}<span>〜</span>${timeField(n, "e", it.to)}<span class="tx"><input type="text" name="${n}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容">${deletable ? `<button type="submit" name="del" value="${dd}_${k}" class="xbtn" formnovalidate>削除</button>` : ""}</span></div>`;
 }
 
 /** "HH:MM" from the hour and minute fields ("" when the hour is empty). */
