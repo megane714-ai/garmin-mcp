@@ -36,10 +36,14 @@ export async function buildBackup(kv: KvLike, today: string): Promise<{ json: st
   }
   for (let i = -48; i <= 24; i += 1) keys.push(`cal:${shiftMonthKey(today.slice(0, 7), i)}`);
   const out: Record<string, string> = {};
-  for (const key of keys) {
-    if (!isBackupKey(key)) continue;
-    const value = await kv.get(key);
-    if (value !== null && value.length <= MAX_VALUE) out[key] = value;
+  const wanted = [...new Set(keys)].filter(isBackupKey);
+  for (let i = 0; i < wanted.length; i += 40) {
+    const part = wanted.slice(i, i + 40);
+    const values = await Promise.all(part.map((k) => kv.get(k)));
+    part.forEach((k, j) => {
+      const v = values[j];
+      if (v !== null && v !== undefined && v.length <= MAX_VALUE) out[k] = v;
+    });
   }
   await kv.put(LAST_KEY, today);
   return { json: JSON.stringify({ app: "health-app-backup", version: 1, exportedAt: today, keys: out }), count: Object.keys(out).length };
