@@ -23,7 +23,7 @@ import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, apply
 import { digestDue, isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
 import { fetchWeighings, recentBodyComposition, type TanitaEnv } from "./tanita";
 import { loadBodyComps } from "./bodycomp";
-import { effectiveWeek } from "./calendar";
+import { effectiveWeek, weekDigest } from "./calendar";
 import { bodyBaseline, dailyReadings, keepHomeReadings, loadHomeReadings } from "./body-baseline";
 import { aggregateSleep, collectTrends, DEFAULT_TREND_METRICS } from "./trends";
 import {
@@ -33,6 +33,7 @@ import {
   loadPlanWeek,
   loadRoutine,
   nextMondayAfter,
+  shiftDate,
   saveRoutine,
   cleanBusy,
   SLOTS,
@@ -534,6 +535,19 @@ async function prepareOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promi
   }
 }
 
+/** The weekly report ends with next week's plans (to check, and to fill in what is missing). */
+async function scheduleBlock(kv: KvLike, now: Date): Promise<string> {
+  try {
+    const start = nextMondayAfter(japanTime(now).date);
+    const days = await weekDigest(kv, start);
+    const open = days.filter((d) => !d.confirmed).length;
+    const names = ["日", "月", "火", "水", "木", "金", "土"];
+    return `■来週の予定（${start.slice(5).replace("-", "/")}〜${shiftDate(start, 6).slice(5).replace("-", "/")}）\n${days.map((d) => `${names[d.weekday]} ${d.date.slice(5).replace("-", "/")}　${d.text}${d.confirmed ? "" : "（基本）"}`).join("\n")}\n${open ? `${open}日は、基本の予定のままです。` : ""}抜けている予定があれば、入力してください：/report/home?tab=log&view=input&month=${start.slice(0, 7)}`;
+  } catch {
+    return "";
+  }
+}
+
 async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<JobResult["reports"][number] | null> {
   const kv = env.OAUTH_KV as unknown as KvLike;
   if (!(await isReportDue(kv, now, kind))) return prepareOne(env, now, kind);
@@ -563,6 +577,7 @@ async function runOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promise<J
       }
     }
     const origin = await siteOrigin(kv);
+    if (kind === "weekly") text = `${text}\n\n${await scheduleBlock(kv, now)}`;
     const sent = await sendTelegram(env, linkify(text, origin), reportButtons(text, origin) ?? undefined);
     if (sent.ok) await markReportSent(kv, now, kind);
     if (sent.ok) {
