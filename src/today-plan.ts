@@ -103,7 +103,7 @@ export interface GymContext {
   tomorrow: boolean;
 }
 
-const isGymWorkout = (w: StoredWorkout): boolean => w.source !== "manual" && (w.venue === "gym" || /体育館|ジム/.test(w.name));
+export const isGymWorkout = (w: StoredWorkout): boolean => w.source !== "manual" && (w.venue === "gym" || /体育館|ジム/.test(w.name));
 const weekdayOf = (d: string): number => new Date(`${d}T00:00:00Z`).getUTCDay();
 
 export function gymContext(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null): GymContext {
@@ -114,6 +114,14 @@ export function gymContext(named: StoredWorkout[], today: string, declaredGymDay
   const recent = gymDates.filter((d) => d <= today && dayNumber(today) - dayNumber(d) <= 56);
   const tomorrow = recent.length >= 2 ? recent.filter((d) => weekdayOf(d) === tomorrowDay).length >= 2 : !!declaredGymDays?.includes(tomorrowDay);
   return { yesterday, tomorrow };
+}
+
+/** Whether today is a gym day: declared for this week, or (when there are enough gym sessions on record) the same weekday as at least 2 of the gym sessions in the last 8 weeks. */
+export function isGymDayToday(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null): boolean {
+  const todayDay = weekdayOf(today);
+  if (declaredGymDays?.includes(todayDay)) return true;
+  const gymDates = [...new Set(named.filter(isGymWorkout).map((w) => w.date))].filter((d) => d < today && dayNumber(today) - dayNumber(d) <= 56);
+  return gymDates.length >= 2 && gymDates.filter((d) => weekdayOf(d) === todayDay).length >= 2;
 }
 
 export interface TodayPick {
