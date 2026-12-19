@@ -533,11 +533,11 @@ function recoveryList(d: Data): string {
 
 // ---------------------------------------------------------------- tabs
 
-function conditionCard(c: Condition | null): string {
+function conditionCard(c: Condition | null, cols = 4): string {
   if (!c) return `<div class="sub">睡眠やBody Batteryのデータを、まだ取得できていません。</div>`;
   const cell = (label: string, value: string, sub = ""): string => `<div style="text-align:center;line-height:1.25"><span class="sub" style="font-size:11px;display:block">${label}</span><b style="font-size:17px">${value}</b>${sub ? `<span class="sub" style="font-size:11px;display:block">${sub}</span>` : ""}</div>`;
   const hrvJa = c.hrvStatus ? ({ BALANCED: "良好", UNBALANCED: "乱れ", LOW: "低い", POOR: "不良" } as Record<string, string>)[c.hrvStatus.toUpperCase()] ?? c.hrvStatus : "";
-  return `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
+  return `<div style="display:grid;grid-template-columns:repeat(${cols},1fr);gap:${cols === 2 ? "10px 4px" : "4px"}">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
 }
 
 /** The seven days (Sunday first) of the week that holds `date`. */
@@ -633,7 +633,7 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const cards = picked
     .map(
       (c, i) =>
-        `<div class="card"><div class="top" style="display:flex;justify-content:space-between"><span><span class="chip up">${c.gym ? "ジムの日のおすすめ" : `おすすめ${picked.length > 1 ? i + 1 : ""}`}</span> <b>${escapeHtml(c.plan)}</b></span><span class="sub">約${c.minutes}分・${c.sets}セット</span></div><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div>`,
+        `<details class="rec"><summary><span><span class="chip up">${c.gym ? "ジムの日のおすすめ" : `おすすめ${picked.length > 1 ? i + 1 : ""}`}</span> <b>${escapeHtml(c.plan)}</b></span><span>約${c.minutes}分・${c.sets}セット</span></summary><div class="card recbody"><div class="sub">回復${c.readiness}%・今週あと${c.remainingSets}セット・前回${c.daysSince}日前${c.gym ? "・ジム" : ""}</div>${c.exercises.map((e) => `<div class="sets">${escapeHtml(e.name)}　${e.sets}セット　${kgNow(c.plan, e.name, e.kg)}</div>`).join("")}<details class="mini"><summary>前回の実績と今日の目標</summary>${recentBody(d, c.plan, groupByPlan(shownWorkouts(d)).find((g) => g.plan === c.plan)?.sessions ?? [])}</details></div></details>`,
     )
     .join("");
   const rest = "";
@@ -662,14 +662,13 @@ function weatherText(w: Weather | null): string {
   return w ? `${escapeHtml(w.place)}　${escapeHtml(w.label)}　${w.minC}〜${w.maxC}℃${w.rainPercent !== null ? `　降水${w.rainPercent}%` : ""}` : "";
 }
 
+/** The coach's word of the day, as the right half of the condition row (the recommended workouts are above, written by the code). */
 function coachCard(d: Data): string {
-  // the recommended workouts are written by the code (always the same as the cards below, for the minutes chosen), not by the AI
-  const pickLine = `<div style="margin-top:8px;font-size:14px"><span class="chip up">今日のおすすめ（${d.suggestedMinutes}分）</span> <b>${d.suggestedNow.length ? d.suggestedNow.map(escapeHtml).join(" ＋ ") : "休養、または時間を長くして探す"}</b></div>`;
   const c = d.coach;
   const body = c.brief
-    ? `<div style="line-height:1.55;font-size:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
+    ? `<div style="line-height:1.5;font-size:13px;display:-webkit-box;-webkit-line-clamp:7;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
     : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
-  return `<div class="card"><div class="sub">コーチより${c.weather ? `　・　${weatherText(c.weather)}` : ""}</div>${body}${pickLine}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:13px"><b>全文を見る・コーチに相談する</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
+  return `<div class="card" style="margin:0;padding:10px"><div class="sub" style="font-size:11px">コーチから${c.weather ? `　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:12px"><b>全文・相談 ›</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
 }
 
 function proposalCard(p: Proposal): string {
@@ -710,7 +709,8 @@ function tabHome(d: Data, query: URLSearchParams): string {
   return `${strip}
 <h2>今日（${label}）</h2>${dayCard}
 <h2>今日のおすすめメニュー</h2>${sug}
-<h2>今日の調子</h2>${coachCard(d)}<div class="card" style="padding-top:8px;padding-bottom:8px">${conditionCard(d.condition)}<div class="sub" style="font-size:11px;margin:6px 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
+<h2>今日の調子</h2><div class="card" style="padding-top:8px;padding-bottom:8px"><div class="sub" style="font-size:11px;margin:0 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
+<div class="cc"><div class="card" style="margin:0;padding:10px">${conditionCard(d.condition, 2)}</div>${coachCard(d)}</div>
 ${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
