@@ -7,6 +7,7 @@
  *  - Buttons: adopt / skip a proposal, choose the muscle group of an exercise, toggle the busy slots and gym days of next week.
  * Pages that need the browser are sent as links (the site address is kept in KV when /telegram/setup runs).
  */
+import { effectiveWeek, savePlanWeekEverywhere } from "./calendar";
 import {
   aliasKey,
   buildNextWeekPlan,
@@ -30,7 +31,6 @@ import {
   placementOf,
   renderNextWeekPlan,
   saveGroupOverrides,
-  savePlanWeek,
   saveWorkout,
   shiftDate,
   SLOT_LABEL,
@@ -367,13 +367,18 @@ interface PlanState {
 async function planState(ctx: Ctx): Promise<PlanState> {
   const today = japanTime(ctx.now).date;
   const weekStart = nextMondayAfter(today);
-  const saved = await loadPlanWeek(ctx.kv);
-  if (saved && saved.weekStart === weekStart) return { weekStart, busy: cleanBusy(saved.busy), gymDays: saved.gymDays };
+  const old = await loadPlanWeek(ctx.kv);
+  const saved = await effectiveWeek(ctx.kv, weekStart, old);
   const routine = await loadRoutine(ctx.kv);
-  const placement = await loadGroupPlacement(ctx.kv);
-  const wanted = Math.max(1, ...EXPECTED_GROUPS.map((g) => placementOf(placement, g).gym));
-  const inferred = inferGymDays(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today, wanted);
-  return { weekStart, busy: cleanBusy(routine ?? DEFAULT_ROUTINE), gymDays: saved?.gymDays?.length ? saved.gymDays : inferred };
+  // gym days: the ones declared; if none were declared for that week (and the person did not clear them on purpose), the usual weekdays from the history
+  const explicit = !!saved && (saved.gymDays.length > 0 || old?.weekStart === weekStart);
+  let gymDays = saved?.gymDays ?? [];
+  if (!explicit) {
+    const placement = await loadGroupPlacement(ctx.kv);
+    const wanted = Math.max(1, ...EXPECTED_GROUPS.map((g) => placementOf(placement, g).gym));
+    gymDays = inferGymDays(await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)), today, wanted);
+  }
+  return { weekStart, busy: cleanBusy(saved ? saved.busy : (routine ?? DEFAULT_ROUTINE)), gymDays };
 }
 
 export function planMarkup(state: PlanState): Markup {
@@ -397,7 +402,7 @@ async function showPlanEditor(ctx: Ctx): Promise<void> {
 async function showPlanResult(ctx: Ctx): Promise<void> {
   const today = japanTime(ctx.now).date;
   const state = await planState(ctx);
-  await savePlanWeek(ctx.kv, state);
+  await savePlanWeekEverywhere(ctx.kv, state);
   const [targets, placement, routine] = [await loadGroupTargets(ctx.kv), await loadGroupPlacement(ctx.kv), await loadRoutine(ctx.kv)];
   const plan = buildNextWeekPlan(today, state, routine, targets, placement, await loadWorkoutsNamed(ctx.kv, shiftDate(today, -56)));
   await send(ctx, renderNextWeekPlan({ nextWeek: plan } as unknown as ReportFacts));
@@ -859,7 +864,7 @@ async function handleCallback(ctx: Ctx, query: Json): Promise<void> {
       const day = Number(part[2]);
       state.gymDays = state.gymDays.includes(day) ? state.gymDays.filter((d) => d !== day) : [...state.gymDays, day];
     }
-    await savePlanWeek(ctx.kv, state);
+    await savePlanWeekEverywhere(ctx.kv, state);
     await answer();
     const message = query.message as Json | undefined;
     if (typeof message?.message_id === "number") await ctx.call("editMessageReplyMarkup", { chat_id: ctx.chatId, message_id: message.message_id, reply_markup: planMarkup(state) });
