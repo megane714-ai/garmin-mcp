@@ -19,7 +19,7 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { dayView, describeDay, effectiveWeek, isDate, loadMonthsFor, loadRecurring, weekDigestOf, type CalMonth, type Recurring } from "./calendar";
-import { buildBackup, lastBackup, restoreBackup } from "./backup";
+import { buildBackup, lastAutoBackup, lastBackup, restoreBackup, sendBackupToTelegram, type BackupEnv, type TgFileCall } from "./backup";
 import { calendarHtml, inputHtml, loadCalView, planCard, saveDayForm, saveMonthForm, saveRecurringForm, type CalView } from "./calendar-view";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
@@ -66,6 +66,8 @@ import {
 } from "./weekly-report";
 
 export interface HomeEnv extends LlmEnv {
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
   MCP_ADMIN_PASSWORD?: string;
 }
 
@@ -76,6 +78,8 @@ export interface HomeHooks {
   refreshBody?: (now: Date) => Promise<void>;
   /** The AI call (tests replace it). */
   ai?: typeof askAi;
+  /** The file upload to Telegram for the backup (tests replace it). */
+  fileCall?: TgFileCall;
 }
 
 const jstDate = (d: Date): string => japanTime(d).date;
@@ -696,7 +700,7 @@ function weatherText(w: Weather | null): string {
 function coachCard(d: Data): string {
   const c = d.coach;
   const body = c.brief
-    ? `<div style="line-height:1.5;font-size:13px;display:-webkit-box;-webkit-line-clamp:7;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
+    ? `<div style="line-height:1.5;font-size:13px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(c.brief)}</div>`
     : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
   return `<div class="card" style="margin:0;padding:10px"><div class="sub" style="font-size:11px">コーチから${c.weather ? `　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:12px"><b>全文・相談 ›</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
 }
@@ -740,7 +744,7 @@ function tabHome(d: Data, query: URLSearchParams): string {
 <h2>今日（${label}）</h2>${dayCard}${nextWeekCard(d)}
 <h2>今日のおすすめメニュー</h2>${sug}
 <h2>今日の調子</h2><div class="card" style="padding-top:8px;padding-bottom:8px"><div class="sub" style="font-size:11px;margin:0 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
-<div class="cc"><div class="card" style="margin:0;padding:10px">${conditionCard(d.condition, 2)}</div>${coachCard(d)}</div>
+<div class="cc"><div class="card ccl">${conditionCard(d.condition, 2)}</div>${coachCard(d)}</div>
 ${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
@@ -1072,12 +1076,13 @@ export function renderTab(d: Data, query: URLSearchParams): { title: string; bod
 
 export const HOME_PATHS = ["/report/home", "/report/home.webmanifest", "/report/home-icon.png", "/report/backup", "/report/backup/file"];
 
-function backupPage(last: string | null, msg: string): string {
+function backupPage(last: string | null, auto: string | null, msg: string): string {
   return `<a class="back" href="/report/home?tab=settings">‹ 設定</a>
 ${msg ? `<div class="card"><b>${escapeHtml(msg)}</b></div>` : ""}
-<div class="sub">設定（目標、部位の目標、種目の設定、予定、コーチの提案など）と、記録（ワークアウト、体組成）を、1つのファイルに書き出します。パスワードや各サービスの鍵は、含みません。最後の書き出し：${last ? escapeHtml(last) : "まだありません"}</div>
-<h2>書き出す</h2><a class="card linkcard" href="/report/backup/file" target="_blank" rel="noopener"><b>バックアップのファイルを書き出す</b><span class="sub">ファイルは、iPhoneの「ファイル」アプリなどに保存してください。</span></a>
-<h2>戻す</h2><div class="card"><div class="sub" style="margin-bottom:6px">書き出したファイルを選ぶと、その内容で上書きします（ファイルに無い項目は、そのままです）。</div><form method="post" action="/report/backup" enctype="multipart/form-data"><input type="file" name="file" accept=".json,application/json"><button type="submit">このファイルで復元する</button></form></div>`;
+<div class="sub">設定（目標、部位の目標、種目の設定、予定、コーチの提案など）と、記録（ワークアウト、体組成）を、1つのファイルにします。パスワードや各サービスの鍵は、含みません。</div>
+<h2>自動のバックアップ</h2><div class="card"><div>7日ごとの夜22時以降に、Telegramのチャットへ、バックアップのファイルを自動で送ります。毎回、同じメッセージのファイルを入れ替えるので、チャットには1つだけ残ります。</div><div class="sub" style="margin-top:6px">前回：${auto ? escapeHtml(auto) : "まだありません"}</div><form method="post" action="/report/backup"><input type="hidden" name="send" value="1"><button type="submit">いますぐ、Telegramに送る</button></form></div>
+<h2>手動で書き出す</h2><a class="card linkcard" href="/report/backup/file" download="health-backup.json"><b>バックアップのファイルを書き出す</b><span class="sub">最後の書き出し：${last ? escapeHtml(last) : "まだありません"}</span></a>
+<h2>戻す</h2><div class="card"><div class="sub" style="margin-bottom:6px">Telegramに届いたファイルなどを選ぶと、その内容で上書きします（ファイルに無い項目は、そのままです）。</div><form method="post" action="/report/backup" enctype="multipart/form-data"><input type="file" name="file" accept=".json,application/json"><button type="submit">このファイルで復元する</button></form></div>`;
 }
 
 /** The plans whose weight probably needs updating (for the Telegram notice). */
@@ -1138,11 +1143,16 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     }
     let msg = "";
     if (request.method === "POST") {
-      const file = (await request.formData()).get("file");
-      const text = file && typeof file !== "string" ? await (file as Blob).text() : "";
-      msg = text ? (await restoreBackup(kv, text)).message : "ファイルが選ばれていません。";
+      const form = await request.formData();
+      if (String(form.get("send") ?? "") === "1") {
+        msg = (await sendBackupToTelegram(env as BackupEnv, kv, now, hooks.fileCall)).message;
+      } else {
+        const file = form.get("file");
+        const text = file && typeof file !== "string" ? await (file as Blob).text() : "";
+        msg = text ? (await restoreBackup(kv, text)).message : "ファイルが選ばれていません。";
+      }
     }
-    return shell("バックアップ", "settings", backupPage(await lastBackup(kv), msg), 200);
+    return shell("バックアップ", "settings", backupPage(await lastBackup(kv), await lastAutoBackup(kv), msg), 200);
   }
 
   const render = async (cookie?: string): Promise<Response> => {
