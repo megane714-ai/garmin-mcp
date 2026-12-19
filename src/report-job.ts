@@ -18,6 +18,7 @@ import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { appPage, ensureBrief, handleHome, sessionCookie, sessionValid } from "./home";
 import { extractCondition, hasCondition, saveCondition } from "./recovery";
+import { autoBackup } from "./backup";
 import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
 import { digestDue, isReportDue, japanTime, loadSchedule, markReportSent, sendTelegram, type ReportEnv, type ReportKind } from "./report-settings";
@@ -650,6 +651,12 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
     }
   } catch {
     // a courtesy message: the job goes on
+  }
+  // the backup file to Telegram, every 7 days at night
+  try {
+    await autoBackup(env, env.OAUTH_KV as unknown as KvLike, now);
+  } catch {
+    // a courtesy copy: the job goes on
   }
   return { outcome: reports.length ? "done" : "not_due", sync, reports };
 }
