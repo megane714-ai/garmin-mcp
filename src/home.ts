@@ -19,7 +19,7 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
 import { effectiveWeek } from "./calendar";
-import { calendarHtml, inputHtml, loadCalView, saveMonthForm, type CalView } from "./calendar-view";
+import { calendarHtml, inputHtml, loadCalView, saveDayForm, saveMonthForm, type CalView } from "./calendar-view";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
 import { weeklySessions } from "./auto-suggest";
@@ -1066,6 +1066,10 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
     if (action === "cal-save") {
       const ym = await saveMonthForm(kv, form);
       return new Response(null, { status: 303, headers: { Location: ym ? `/report/home?tab=log&view=input&month=${ym}&msg=${encodeURIComponent("予定を保存しました。")}` : "/report/home?tab=log", "Cache-Control": "no-store" } });
+    }
+    if (action === "cal-save-day") {
+      const date = await saveDayForm(kv, form);
+      return new Response(null, { status: 303, headers: { Location: date ? `/report/home?tab=log&view=cal&month=${date.slice(0, 7)}&date=${date}` : "/report/home?tab=log", "Cache-Control": "no-store" } });
     }
     const back = (msg = ""): Response => new Response(null, { status: 303, headers: { Location: `/report/home?tab=coach${msg ? `&msg=${encodeURIComponent(msg)}` : ""}`, "Cache-Control": "no-store" } });
     if (action === "plan-ack") {
