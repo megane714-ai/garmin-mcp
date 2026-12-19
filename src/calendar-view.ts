@@ -117,8 +117,25 @@ export function inputHtml(cv: CalView, ctx: { today: string }): string {
 <form method="post" action="/report/home"><input type="hidden" name="action" value="cal-save"><input type="hidden" name="month" value="${cv.ym}">${days.join("")}<div class="savebar"><button type="submit">${Number(cv.ym.slice(5))}月の予定を保存する</button></div></form>`;
 }
 
+const hourSelect = (name: string, key: string, value: string): string =>
+  `<select name="${name}" data-k="${key}" aria-label="時"><option value="">--</option>${Array.from({ length: 24 }, (_, h) => `<option value="${h}"${value !== "" && Number(value.slice(0, 2)) === h ? " selected" : ""}>${h}時</option>`).join("")}</select>`;
+const minuteSelect = (name: string, key: string, value: string): string => {
+  const cur = value ? Math.floor(Number(value.slice(3)) / 5) * 5 : 0;
+  return `<select name="${name}" data-k="${key}" aria-label="分">${Array.from({ length: 12 }, (_, i) => i * 5).map((m) => `<option value="${String(m).padStart(2, "0")}"${m === cur ? " selected" : ""}>${String(m).padStart(2, "0")}分</option>`).join("")}</select>`;
+};
+
 function itemRow(dd: string, k: number, it: CalItem): string {
-  return `<div class="it"><input type="time" name="it_${dd}_${k}_f" value="${it.from}" aria-label="開始"><span>〜</span><input type="time" name="it_${dd}_${k}_e" value="${it.to}" aria-label="終了"><input type="text" name="it_${dd}_${k}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容"></div>`;
+  const n = `it_${dd}_${k}`;
+  return `<div class="it"><span class="tm">${hourSelect(`${n}_fh`, "fh", it.from)}${minuteSelect(`${n}_fm`, "fm", it.from)}</span><span>〜</span><span class="tm">${hourSelect(`${n}_eh`, "eh", it.to)}${minuteSelect(`${n}_em`, "em", it.to)}</span><input type="text" name="${n}_t" value="${escapeHtml(it.text)}" maxlength="40" placeholder="予定" aria-label="予定の内容"></div>`;
+}
+
+/** "HH:MM" from the hour and minute fields ("" when the hour is empty). */
+function readTime(form: FormData, name: string): string {
+  const h = String(form.get(`${name}h`) ?? "");
+  if (!/^\d{1,2}$/.test(h) || Number(h) > 23) return "";
+  const m = String(form.get(`${name}m`) ?? "00");
+  const mm = /^\d{1,2}$/.test(m) && Number(m) <= 59 ? Math.floor(Number(m) / 5) * 5 : 0;
+  return `${h.padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
 /** Reads the month form: every day of the month, kept only when it differs from the usual week. */
@@ -131,9 +148,10 @@ export function parseMonthForm(form: FormData, ym: string, routine: BusyMap): Ca
     for (let k = 0; k < MAX_ITEMS_PER_DAY + 2; k += 1) {
       const text = String(form.get(`it_${dd}_${k}_t`) ?? "").trim().slice(0, 40);
       if (!text) continue;
-      const f = String(form.get(`it_${dd}_${k}_f`) ?? "");
-      const e = String(form.get(`it_${dd}_${k}_e`) ?? "");
-      items.push({ from: /^([01]\d|2[0-3]):[0-5]\d$/.test(f) ? f : "", to: /^([01]\d|2[0-3]):[0-5]\d$/.test(e) ? e : "", text });
+      const from = readTime(form, `it_${dd}_${k}_f`);
+      let to = readTime(form, `it_${dd}_${k}_e`);
+      if (!from || to <= from) to = ""; // the end must come after the start
+      items.push({ from, to, text });
       if (items.length >= MAX_ITEMS_PER_DAY) break;
     }
     const checked = new Set<Slot>(SLOTS.filter((s) => form.get(`b_${dd}_${s}`) === "1"));
