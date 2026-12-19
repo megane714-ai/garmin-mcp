@@ -18,8 +18,8 @@ import { appPage, COOKIE, escapeHtml, MAX_AGE, makeSession, sameText, sessionCoo
 
 export { appPage, makeSession, sessionCookie, sessionValid };
 import { askAi, type LlmEnv } from "./weekly-report";
-import { effectiveWeek } from "./calendar";
-import { calendarHtml, inputHtml, loadCalView, saveDayForm, saveMonthForm, type CalView } from "./calendar-view";
+import { dayView, effectiveWeek, isDate, loadMonthsFor, type CalMonth } from "./calendar";
+import { calendarHtml, inputHtml, loadCalView, planCard, saveDayForm, saveMonthForm, type CalView } from "./calendar-view";
 import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
 import { weeklySessions } from "./auto-suggest";
@@ -113,6 +113,8 @@ export interface Data {
   gymDays: number[] | null;
   /** The month shown in the records tab (loaded only for that tab). */
   cal?: CalView | null;
+  /** The plans of the week shown on the home screen (loaded only for that tab). */
+  homeCal?: { months: Record<string, CalMonth>; routine: Record<string, ("am" | "pm" | "eve")[]> };
   /** Questions about exercises waiting for an answer (rest-pause, machine limit, end of a weight hold). */
   questions: Question[];
   /** The home scale's daily readings (weight, body fat) and the baseline worked out with the high-accuracy sheet. */
@@ -538,14 +540,35 @@ function conditionCard(c: Condition | null): string {
   return `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px">${cell("睡眠", c.sleepHours !== null ? `${c.sleepHours}<small>h</small>` : "－", c.sleepScore !== null ? `スコア${c.sleepScore}` : "")}${cell("Body Battery", c.bodyBatteryWake !== null ? `${c.bodyBatteryWake}` : c.bodyBatteryHigh !== null ? `${c.bodyBatteryHigh}` : "－", c.bodyBatteryWake !== null ? "起床時" : "最高")}${cell("HRV", c.hrv !== null ? `${c.hrv}<small>ms</small>` : "－", hrvJa)}${cell("安静時心拍", c.restingHr !== null ? `${c.restingHr}` : "－", "bpm")}</div><div class="sub" style="margin-top:2px;font-size:11px;text-align:right">${shortDate(c.date)}のデータ</div>`;
 }
 
-function weekStrip(d: Data): string {
-  const days = Array.from({ length: 7 }, (_, i) => shiftDate(d.weekStart, i));
-  return `<div class="strip">${days
+/** The seven days (Sunday first) of the week that holds `date`. */
+export function sundayWeek(date: string): string[] {
+  const start = shiftDate(date, -new Date(`${date}T00:00:00Z`).getUTCDay());
+  return Array.from({ length: 7 }, (_, i) => shiftDate(start, i));
+}
+
+/** The day chosen on the home screen (?date=), today when none or not a date. */
+function chosenDate(d: Data, query: URLSearchParams): string {
+  const q = query.get("date");
+  return isDate(q) ? q : d.today;
+}
+
+function weekStrip(d: Data, sel: string): string {
+  const days = sundayWeek(sel);
+  const min = query_min(d);
+  const cells = days
     .map((day) => {
       const trained = d.split.some((w) => w.date === day && setCount(w) > 0);
-      return `<a href="/report/home?tab=log&date=${day}" class="sd${day === d.today ? " today" : ""}${trained ? " on" : ""}"><span>${weekdayOf(day)}</span><b>${Number(day.slice(8))}</b><i></i></a>`;
+      return `<a href="/report/home?tab=home&date=${day}${min}" class="sd${day === d.today ? " today" : ""}${day === sel ? " sel" : ""}${trained ? " on" : ""}"><span>${weekdayOf(day)}</span><b>${Number(day.slice(8))}</b><i></i></a>`;
     })
-    .join("")}</div>`;
+    .join("");
+  return `<div class="strip">${cells}</div><div class="wk"><a href="/report/home?tab=home&date=${shiftDate(sel, -7)}${min}">‹ 前の週</a>${sel !== d.today ? `<a href="/report/home?tab=home${min}">今日へ</a>` : "<span></span>"}<a href="/report/home?tab=home&date=${shiftDate(sel, 7)}${min}">次の週 ›</a></div>`;
+}
+const query_min = (d: Data): string => (d.suggestedMinutes && d.suggestedMinutes !== 60 ? `&min=${d.suggestedMinutes}` : "");
+
+/** The rough training plan of a day (only for the days of next week, which the planner covers). */
+function plannedText(d: Data, date: string): string {
+  const p = d.nextWeek.days.find((x) => x.date === date);
+  return p ? `${p.kind === "gym" ? "ジム" : "家"}・${p.groups.map((g) => g.group).join("・")}` : "";
 }
 
 const MINUTE_CHOICES = [30, 45, 60, 90];
@@ -670,9 +693,25 @@ ${postForm({ action: "coach-brief" }, "今日の一言を作り直す", "ghost")
 
 function tabHome(d: Data, query: URLSearchParams): string {
   const sug = suggestToday(d, query); // first: it decides the recommended workouts the coach card shows
-  return `${weekStrip(d)}
+  const sel = chosenDate(d, query);
+  const strip = weekStrip(d, sel);
+  const hc = d.homeCal;
+  const dayCard = hc
+    ? planCard(dayView(hc.months[sel.slice(0, 7)] ?? {}, hc.routine, sel), plannedText(d, sel), `<a class="sub" style="color:var(--accent)" href="/report/home?tab=log&view=cal&month=${sel.slice(0, 7)}&date=${sel}">予定を編集 ›</a>`)
+    : "";
+  const label = `${Number(sel.slice(5, 7))}月${Number(sel.slice(8))}日（${weekdayOf(sel)}）`;
+  if (sel < d.today) {
+    const work = dayWorkoutBlocks(d, sel);
+    return `${strip}<h2>${label}</h2>${dayCard}${work || `<div class="card sub">この日のワークアウトの記録はありません。</div>`}`;
+  }
+  if (sel > d.today) {
+    return `${strip}<h2>${label}</h2>${dayCard}<div class="card sub">おすすめのメニューは、その日の朝の回復の状態から決まります。予定を入れると、トレーニングは、予定のない時間帯に組まれます。</div>`;
+  }
+  return `${strip}
+<h2>今日（${label}）</h2>${dayCard}
+<h2>今日のおすすめメニュー</h2>${sug}
 <h2>今日の調子</h2>${coachCard(d)}<div class="card" style="padding-top:8px;padding-bottom:8px">${conditionCard(d.condition)}<div class="sub" style="font-size:11px;margin:6px 0 2px">筋肉の回復（％・緑＝回復、黄＝回復中、赤＝疲労）</div>${recoveryDonuts(d)}</div>
-<h2>トレーニングを始める</h2>${sug}${otherWorkouts(d, d.suggestedNow)}
+${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
 <h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>`;
@@ -707,10 +746,7 @@ function tabLog(d: Data): string {
     today: d.today,
     done,
     detail: (date) => dayWorkoutBlocks(d, date),
-    planned: (date) => {
-      const p = d.nextWeek.days.find((x) => x.date === date);
-      return p ? `${p.kind === "gym" ? "ジム" : "家"}・${p.groups.map((g) => g.group).join("・")}` : "";
-    },
+    planned: (date) => plannedText(d, date),
   });
 }
 
@@ -1043,7 +1079,13 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
 
   const render = async (cookie?: string): Promise<Response> => {
     const data = await gather(kv, now, hooks);
-    if (url.searchParams.get("tab") === "log") data.cal = await loadCalView(kv, url.searchParams, data.today);
+    const tabName = url.searchParams.get("tab") ?? "home";
+    if (tabName === "log") data.cal = await loadCalView(kv, url.searchParams, data.today);
+    if (!["log", "analysis", "plan", "body", "coach", "settings"].includes(tabName)) {
+      const dq = url.searchParams.get("date");
+      const sel = isDate(dq) ? dq : data.today;
+      data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), sel]), routine: await loadRoutine(kv) };
+    }
     const { title, body, tab } = renderTab(data, url.searchParams);
     return shell(title, tab, body, 200, cookie, true, { plan: data.updates.length });
   };
