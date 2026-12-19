@@ -66,7 +66,7 @@ function itemLine(it: CalItem): string {
 export function calendarHtml(cv: CalView, ctx: CalContext): string {
   const total = daysInMonth(cv.ym);
   const first = `${cv.ym}-01`;
-  const lead = (dow(first) + 6) % 7; // Monday first
+  const lead = dow(first); // Sunday first
   const cells: string[] = Array.from({ length: lead }, () => `<span class="cd off"></span>`);
   let trained = 0;
   for (let n = 1; n <= total; n += 1) {
@@ -82,7 +82,7 @@ export function calendarHtml(cv: CalView, ctx: CalContext): string {
     ].join("");
     cells.push(`<a class="${cls}" href="${href("cal", cv.ym, date)}"><b>${n}</b>${lines}</a>`);
   }
-  const head = ["月", "火", "水", "木", "金", "土", "日"].map((w) => `<span class="dw">${w}</span>`).join("");
+  const head = ["日", "月", "火", "水", "木", "金", "土"].map((w) => `<span class="dw">${w}</span>`).join("");
   const grid = `<div class="cal">${head}${cells.join("")}</div>`;
   const summary = `<div class="sub" style="margin:6px 2px">${Number(cv.ym.slice(5))}月は、${trained}日トレーニングしました。<span class="lg"><i class="w">緑</i>実施 <i class="g">ジム</i>候補 <i class="e">青</i>予定</span></div>`;
   let detail = `<div class="card sub">日付をタップすると、その日の予定と記録が表示されます。</div>`;
