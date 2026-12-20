@@ -34,7 +34,8 @@ import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { isGymDayToday, isGymWorkout, candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { loadHiddenWorkouts, setWorkoutHidden, ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
 import { deloadCheck, describeRecord, detectRecords, restAnalysis, restText as restClock, type DeloadCheck, type PersonalRecord, type RestRow } from "./insights";
-import { estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
+import { baseNeedHours, estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
+import { analyzeRecovery, factorsOf, type PersonalRecovery } from "./recovery-personal";
 import {
   ACTION_LABEL,
   defaultRepRange,
@@ -110,6 +111,8 @@ export interface Data {
   acks: PlanAcks;
   condition: Condition | null;
   recovery: ReturnType<typeof estimateRecovery>;
+  /** Recovery times adjusted from the person's own records, per muscle group. */
+  personalRecovery: PersonalRecovery[];
   progress: ReturnType<typeof groupProgress>;
   nextWeek: ReturnType<typeof buildNextWeekPlan>;
   body: BodyComp[];
@@ -257,6 +260,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
   const split = splitMixedWorkouts(named, overrides);
   const weekStart = sundayOf(today);
+  const personalRecovery = analyzeRecovery(split, EXPECTED_GROUPS, overrides, today);
   const advice = adviseExercises(split.filter((w) => w.date >= shiftDate(today, -60)), settings, today);
   const result: Data = {
     today,
@@ -269,7 +273,8 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     updates: visibleUpdates(withAdvice(planUpdates(named.filter((w) => w.date >= shiftDate(today, -60) && !hidden.includes(w.name))), advice), acks),
     acks,
     condition,
-    recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides),
+    personalRecovery,
+    recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides, factorsOf(personalRecovery)),
     progress: groupProgress(split.filter((w) => w.date >= weekStart), targets),
     nextWeek: buildNextWeekPlan(today, await effectiveWeek(kv, nextWeekStart(today), planWeek), routine, targets, placement, split),
     body: body.slice(-12),
@@ -536,6 +541,21 @@ function recoveryList(d: Data): string {
       return `<div class="row"><span class="name">${escapeHtml(r.group)}</span><span class="bar"><i class="${cls}" style="width:${r.percent}%"></i></span><span class="num">${r.state === "untrained" ? "－" : `${r.percent}%`}</span></div><div class="sub rsub">${r.lastDate ? `${shortDate(r.lastDate)}（${r.daysSince}日前）に${r.sets}セット相当・${stateText(r.state)}` : "直近10日は未実施"}</div>`;
     })
     .join("");
+}
+
+/** The recovery time of each group: the standard, and the person's own when the records support an adjustment. */
+function personalRecoveryCard(d: Data): string {
+  const rows = d.personalRecovery
+    .map((p) => {
+      const sets = p.typicalSets || 8;
+      const std = Math.round(baseNeedHours(p.group, sets));
+      const mine = Math.round(std * p.factor);
+      const state =
+        p.status === "insufficient" ? `<span class="sub">データ不足（${p.pairs}組）</span>` : p.status === "adjusted" ? `<b>${mine}時間</b> <span class="sub">標準${std}時間・${p.pairs}組</span>` : `<span>標準どおり</span> <span class="sub">${std}時間・${p.pairs}組</span>`;
+      return `<div class="wrow"><b>${escapeHtml(p.group)}</b><span>${state}</span></div>`;
+    })
+    .join("");
+  return `<div class="card">${rows}<div class="sub" style="margin-top:6px">同じ部位の前回と今回の、推定1RMの変化から、あなたの回復の速さを調べています。標準より早く回復している部位は、時間を短く、回復しきれていない部位は、長くします（最大±20%）。記録が増えるほど、確かになります。「組」は、比べられた記録の数です。</div></div>`;
 }
 
 // ---------------------------------------------------------------- tabs
@@ -852,6 +872,7 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
 <h2>部位別のセット数</h2><div class="card">${groupRows}</div>
 <h2>種目の推移</h2>${exercise}
 <h2>休憩時間</h2>${restCard(d)}
+<h2>あなたの回復の時間</h2>${personalRecoveryCard(d)}
 <h2>筋肉の回復の目安</h2><div class="card">${recoveryDonuts(d)}<div style="margin-top:12px">${recoveryList(d)}</div><div class="sub" style="margin-top:8px">「何を、何セット行ったか」と「経過時間」から計算した<b>目安</b>です（補助的に使う筋肉は、少なめに数えています）。睡眠が6時間未満、Body Batteryが低い、HRVが乱れている日は、回復を遅めに見積もります。実際の回復には個人差があるので、感覚と合わせて使ってください。</div></div>`;
 }
 
