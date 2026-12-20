@@ -107,6 +107,29 @@ const HELPERS: Record<string, Record<string, number>> = {
 /** The most a helping muscle's recovery can be lowered by fresh helping work (percentage points). */
 const HELPER_MAX_PENALTY = 30;
 
+/**
+ * Starting point of the recovery time of a muscle after a session, in hours: base + per set, kept between min and max.
+ * General rules of thumb, not measurements: small muscles (arms, shoulders, abs) recover faster than large ones, and legs
+ * (heavy, multi-joint, lengthening work) slowest. The person's own records then adjust it (see recovery-personal.ts).
+ */
+const NEED: Record<string, { base: number; perSet: number; min: number; max: number }> = {
+  脚: { base: 36, perSet: 6, min: 48, max: 96 },
+  胸: { base: 30, perSet: 5, min: 48, max: 84 },
+  背中: { base: 30, perSet: 5, min: 48, max: 84 },
+  肩: { base: 24, perSet: 5, min: 36, max: 72 },
+  二頭筋: { base: 24, perSet: 4, min: 36, max: 66 },
+  三頭筋: { base: 24, perSet: 4, min: 36, max: 66 },
+  前腕: { base: 24, perSet: 4, min: 36, max: 66 },
+  腹: { base: 18, perSet: 4, min: 24, max: 48 },
+};
+const DEFAULT_NEED = { base: 36, perSet: 6, min: 48, max: 96 };
+
+/** The standard recovery time (hours) of a muscle group after a session of this many sets. */
+export function baseNeedHours(group: string, sets: number): number {
+  const p = NEED[group] ?? DEFAULT_NEED;
+  return Math.min(p.max, Math.max(p.min, p.base + p.perSet * sets));
+}
+
 export interface MuscleRecovery {
   group: string;
   lastDate: string | null;
@@ -130,6 +153,8 @@ export function estimateRecovery(
   groups: string[],
   condition: Condition | null,
   overrides: GroupOverrides = {},
+  /** Personal factors per group (1 = standard, below 1 = recovers faster), from recovery-personal.ts. */
+  factors: Record<string, number> = {},
 ): MuscleRecovery[] {
   // load per group per day: the muscle's own sets, and (separately) the sets it only helped with
   const load = new Map<string, Map<string, number>>();
@@ -162,7 +187,7 @@ export function estimateRecovery(
     let last = dates[dates.length - 1] ?? null;
     const direct = last !== null && dayNumber(today) - dayNumber(last) <= 10;
     let sets = direct ? Math.round((days!.get(last!) ?? 0) * 10) / 10 : 0;
-    let needHours = direct ? Math.min(96, Math.max(48, 36 + 6 * sets)) * slow : 0;
+    let needHours = direct ? baseNeedHours(group, sets) * slow * (factors[group] ?? 1) : 0;
     let percent = 100;
     if (direct) {
       const hoursSince = Math.max(0, (dayNumber(today) - dayNumber(last!)) * 24 + (hourNow - 18)); // sessions are usually in the evening
