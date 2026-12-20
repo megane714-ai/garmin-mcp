@@ -40,7 +40,7 @@ export interface Schedule {
 }
 
 export const DEFAULT_SCHEDULES: Record<ReportKind, Schedule> = {
-  weekly: { enabled: true, days: [0], hour: 21 },
+  weekly: { enabled: true, days: [6], hour: 21 },
   daily: { enabled: false, days: [], hour: 21 },
 };
 
