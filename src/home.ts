@@ -56,7 +56,7 @@ import {
   loadPlanWeek,
   loadRoutine,
   loadWorkouts,
-  nextMondayAfter,
+  nextWeekStart,
   shiftDate,
   splitMixedWorkouts,
   type ExerciseAdvice,
@@ -147,9 +147,8 @@ export interface Data {
   coach: { brief: string | null; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
 }
 
-function mondayOf(date: string): string {
-  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
-  return shiftDate(date, -((day + 6) % 7));
+function sundayOf(date: string): string {
+  return shiftDate(date, -new Date(`${date}T00:00:00Z`).getUTCDay());
 }
 
 const WEATHER_KEY = "coach:weather";
@@ -257,7 +256,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   const warmupCounts: Record<string, number> = {};
   for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
   const split = splitMixedWorkouts(named, overrides);
-  const weekStart = mondayOf(today);
+  const weekStart = sundayOf(today);
   const advice = adviseExercises(split.filter((w) => w.date >= shiftDate(today, -60)), settings, today);
   const result: Data = {
     today,
@@ -272,7 +271,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     condition,
     recovery: estimateRecovery(split, today, jst.hour, EXPECTED_GROUPS, condition, overrides),
     progress: groupProgress(split.filter((w) => w.date >= weekStart), targets),
-    nextWeek: buildNextWeekPlan(today, await effectiveWeek(kv, nextMondayAfter(today), planWeek), routine, targets, placement, split),
+    nextWeek: buildNextWeekPlan(today, await effectiveWeek(kv, nextWeekStart(today), planWeek), routine, targets, placement, split),
     body: body.slice(-12),
     goals,
     questions: await pendingQuestions(kv, today),
@@ -569,7 +568,7 @@ function weekCount(d: Data, days: string[]): string {
   const aim = Math.max(1, Math.min(7, d.mid.state?.sessionsPerWeek ?? d.goals.long?.sessionsPerWeek ?? 4));
   const done = days.filter((day) => d.split.some((w) => w.date === day && setCount(w) > 0)).length;
   const dots = Array.from({ length: Math.max(aim, done) }, (_, i) => `<i class="${i < done ? "f" : ""}"></i>`).join("");
-  return `<div class="wc"><span>この週のトレーニング <b>${done}</b>/${aim}日${done >= aim ? "　達成！" : ""}</span><span class="dots">${dots}</span></div>`;
+  return `<div class="wc"><span>${shortDate(days[0]!)}〜${shortDate(days[6]!)}のトレーニング <b>${done}</b>/${aim}日${done >= aim ? "　達成！" : ""}</span><span class="dots">${dots}</span></div>`;
 }
 
 /** First day of the strip: yesterday by default (so the days ahead are shown), or ?from=. */
@@ -594,12 +593,12 @@ function weekStrip(d: Data, sel: string, fromQ: string | null): string {
 const query_min = (d: Data): string => (d.suggestedMinutes && d.suggestedMinutes !== 60 ? `&min=${d.suggestedMinutes}` : "");
 
 /** The rough training plan of a day (only for the days of next week, which the planner covers). */
-/** Friday to Sunday: next week's plans for a check, with the days that only have the usual week marked. */
+/** Thursday to Saturday: next week's plans for a check, with the days that only have the usual week marked. */
 function nextWeekCard(d: Data): string {
   const wd = new Date(`${d.today}T00:00:00Z`).getUTCDay();
   const hc = d.homeCal;
-  if (!hc || ![5, 6, 0].includes(wd)) return "";
-  const start = nextMondayAfter(d.today);
+  if (!hc || ![4, 5, 6].includes(wd)) return "";
+  const start = nextWeekStart(d.today);
   const rows = weekDigestOf(start, hc.months, hc.routine, hc.recurring);
   const open = rows.filter((r) => !r.confirmed).length;
   return `<details class="rec"><summary><span><b>来週の予定の確認</b> <span class="sub">${shortDate(start)}〜${shortDate(shiftDate(start, 6))}</span></span><span>${open ? `未確認${open}日` : "確認済み"}</span></summary><div class="card recbody">${rows.map((r) => `<div class="wrow"><b>${WEEKDAYS[r.weekday]} ${shortDate(r.date)}</b><span>${escapeHtml(r.text)}${r.confirmed ? "" : ` <span class="sub">（基本の予定のまま）</span>`}</span></div>`).join("")}<div class="sub" style="margin-top:6px">${open ? `${open}日は、基本の予定のままです。抜けている予定がないか、確認してください。` : "すべての日に、予定が入っています。"}</div><a class="linkcard" style="display:block;margin-top:8px;color:var(--accent);font-weight:600" href="/report/home?tab=log&view=input&month=${start.slice(0, 7)}#d-${start.slice(8)}">予定を入力・修正する ›</a></div></details>`;
@@ -761,7 +760,7 @@ function tabHome(d: Data, query: URLSearchParams): string {
 ${otherWorkouts(d, d.suggestedNow)}
 ${d.updates.length ? `<a class="card warn linkcard" href="/report/home?tab=plan"><b>ワークアウトの更新が${d.updates.length}件あります</b><span class="sub">タップして、重量を確認</span></a>` : ""}
 ${questionCards(d)}${insightCards(d)}${analysisSummary(d)}
-<h2>今週の部位別セット数</h2><div class="card">${progressBars(d)}</div>${backupNudge(d)}`;
+<h2>今週の部位別セット数（${shortDate(d.weekStart)}〜${shortDate(shiftDate(d.weekStart, 6))}）</h2><div class="card">${progressBars(d)}</div>${backupNudge(d)}`;
 }
 
 /** The workouts done on one day, with their sets (for the chosen day of the calendar). */
@@ -816,8 +815,8 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
     bars = Array.from({ length: 7 }, (_, i) => shiftDate(from, i)).map((day) => ({ label: weekdayOf(day), value: inRange.filter((w) => w.date === day).reduce((n, w) => n + volumeOf(w), 0) }));
   } else {
     const weeks = Math.ceil(range.days / 7);
-    const firstMonday = mondayOf(from);
-    bars = Array.from({ length: weeks + 1 }, (_, i) => shiftDate(firstMonday, i * 7))
+    const firstSunday = sundayOf(from);
+    bars = Array.from({ length: weeks + 1 }, (_, i) => shiftDate(firstSunday, i * 7))
       .filter((start) => start <= d.today)
       .map((start) => ({ label: shortDate(start), value: inRange.filter((w) => w.date >= start && w.date < shiftDate(start, 7)).reduce((n, w) => n + volumeOf(w), 0) }));
   }
@@ -1180,7 +1179,7 @@ export async function handleHome(request: Request, env: HomeEnv, kv: KvLike, now
       const dq = url.searchParams.get("date");
       const sel = isDate(dq) ? dq : data.today;
       const stripList = stripDays(data.today, url.searchParams.get("from"), sel);
-      const nextMon = nextMondayAfter(data.today);
+      const nextMon = nextWeekStart(data.today);
       data.homeCal = { months: await loadMonthsFor(kv, [...sundayWeek(sel), ...stripList, sel, ...Array.from({ length: 7 }, (_, i) => shiftDate(nextMon, i))]), routine: await loadRoutine(kv), recurring: await loadRecurring(kv) };
       data.backupLast = await lastBackup(kv);
     }
