@@ -189,7 +189,7 @@ export async function loadMonthsFor(kv: KvLike, dates: string[]): Promise<Record
 }
 
 /**
- * The week starting at `weekStart` (a Monday) as the planner wants it, or null when the calendar has nothing of its own for those 7 days.
+ * The week starting at `weekStart` (a Sunday) as the planner wants it, or null when the calendar has nothing of its own for those 7 days.
  * Busy slots are by weekday, so a day's own entry stands for its weekday in that week.
  */
 export async function weekFromCalendar(kv: KvLike, weekStart: string, routine?: BusyMap): Promise<PlanWeek | null> {
