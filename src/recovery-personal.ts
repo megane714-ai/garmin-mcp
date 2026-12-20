@@ -10,11 +10,16 @@
  * Only sessions that were demanding count: a muscle trained every day with weights it can lift easily shows no drop, and that must
  * not be read as fast recovery. A session counts as demanding when most of its exercises either lost reps from set to set (a sign
  * of working close to the limit) or set a new best estimated 1RM. Sessions that are mostly neither are reported as "light".
+ *
+ * Rest-pause changes how the sets must be read: the reps of the later mini-sets say nothing about the load, and the set is taken to
+ * the limit by design. So for an exercise marked as rest-pause only the first set gives the estimated 1RM, and its sessions count as
+ * demanding. An exercise whose rest-pause use was never confirmed (no answer saved) is left out entirely, because its sets cannot be
+ * read safely; the screen lists such exercises so that they get answered.
  */
 
 import { bestE1rm } from "./insights";
 import { baseNeedHours } from "./recovery";
-import { groupOfExercise, type GroupOverrides, type StoredWorkout } from "./weekly-report";
+import { groupOfExercise, type ExerciseSettings, type GroupOverrides, type StoredWorkout } from "./weekly-report";
 
 export interface PersonalRecovery {
   group: string;
@@ -32,6 +37,8 @@ export interface PersonalRecovery {
   light: boolean;
   /** Sessions looked at for that. */
   sessions: number;
+  /** Exercises of this group left out because rest-pause use was not confirmed yet. */
+  unconfirmed: string[];
 }
 
 const MIN_EACH = 5;
@@ -51,7 +58,8 @@ interface Session {
   hard: boolean;
 }
 
-function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: GroupOverrides): Session[] {
+function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: GroupOverrides, settings?: ExerciseSettings): { sessions: Session[]; unconfirmed: string[] } {
+  const unconfirmed = new Set<string>();
   const byDate = new Map<string, Session>();
   const effort = new Map<string, { hard: number; all: number }>();
   const best = new Map<string, number>();
@@ -60,11 +68,22 @@ function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: Gr
       if (groupOfExercise(e.exercise, e.category, overrides) !== group) continue;
       const sets = e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
       if (!sets) continue;
+      const cfg = settings?.[e.exercise];
+      if (settings && cfg?.style === undefined && !cfg?.rpAsked) {
+        unconfirmed.add(e.exercise);
+        continue;
+      }
+      const restPause = cfg?.style === "restpause";
       const cur = byDate.get(w.date) ?? { date: w.date, sets: 0, e1: new Map<string, number>(), hard: false };
       cur.sets += sets;
-      const e1 = bestE1rm(e.sets);
+      const e1 = bestE1rm(restPause ? e.sets.slice(0, 1) : e.sets);
       if (e1 !== null) cur.e1.set(e.exercise, Math.max(cur.e1.get(e.exercise) ?? 0, e1));
-      if (sets >= 2) {
+      if (restPause) {
+        const eff = effort.get(w.date) ?? { hard: 0, all: 0 };
+        eff.all += 1;
+        eff.hard += 1; // taken to the limit by design
+        effort.set(w.date, eff);
+      } else if (sets >= 2) {
         const reps = e.sets.map((s) => s.reps).filter((r): r is number => typeof r === "number" && r > 0);
         const lost = reps.length >= 2 && Math.max(...reps) - Math.min(...reps) >= 2;
         const prev = best.get(e.exercise);
@@ -82,12 +101,12 @@ function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: Gr
     const eff = effort.get(s.date);
     s.hard = !!eff && eff.all > 0 && eff.hard / eff.all >= 0.5;
   }
-  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return { sessions: [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)), unconfirmed: [...unconfirmed] };
 }
 
-export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], overrides: GroupOverrides, today: string): PersonalRecovery[] {
+export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], overrides: GroupOverrides, today: string, settings?: ExerciseSettings): PersonalRecovery[] {
   return groups.map((group) => {
-    const sessions = sessionsOfGroup(workouts.filter((w) => w.date <= today), group, overrides);
+    const { sessions, unconfirmed } = sessionsOfGroup(workouts.filter((w) => w.date <= today), group, overrides, settings);
     const early: number[] = [];
     const rested: number[] = [];
     for (let i = 1; i < sessions.length; i++) {
@@ -106,7 +125,7 @@ export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], ove
     }
     const typicalSets = Math.round(median(sessions.map((s) => s.sets)));
     const light = sessions.length >= 6 && sessions.filter((s) => s.hard).length / sessions.length < 0.3;
-    const base = { group, pairs: early.length + rested.length, early: { n: early.length, mean: mean(early) }, rested: { n: rested.length, mean: mean(rested) }, typicalSets, light, sessions: sessions.length };
+    const base = { group, pairs: early.length + rested.length, early: { n: early.length, mean: mean(early) }, rested: { n: rested.length, mean: mean(rested) }, typicalSets, light, sessions: sessions.length, unconfirmed };
     let factor = 1;
     if (rested.length >= 6 && mean(rested) <= -0.03) {
       // even the rested sessions drop: the muscle needs longer
