@@ -47,8 +47,9 @@ export type QuestionKind = "wu" | "rp" | "mx" | "hd";
 
 /** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
 export function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): QuestionKind | null {
-  if (a.lastDate < shiftDate(today, -7)) return null;
   const setting = state.settings[a.exercise] ?? {};
+  // rest-pause is asked about for every recent exercise (the personal recovery analysis needs the answer), the other questions only for the last week
+  if (a.lastDate < shiftDate(today, -7)) return !setting.rpAsked && setting.style === undefined ? "rp" : null;
   if (state.warmups.has(a.exercise) && !setting.wuAsked && setting.warmupSets === undefined) return "wu";
   if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
   if (!setting.rpAsked && setting.style === undefined) return "rp";
