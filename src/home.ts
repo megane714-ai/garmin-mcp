@@ -552,10 +552,11 @@ function personalRecoveryCard(d: Data): string {
       const mine = Math.round(std * p.factor);
       const state =
         p.status === "insufficient" ? `<span class="sub">データ不足（${p.pairs}組）</span>` : p.status === "adjusted" ? `<b>${mine}時間</b> <span class="sub">標準${std}時間・${p.pairs}組</span>` : `<span>標準どおり</span> <span class="sub">${std}時間・${p.pairs}組</span>`;
-      return `<div class="wrow"><b>${escapeHtml(p.group)}</b><span>${state}</span></div>`;
+      return `<div class="wrow"><b>${escapeHtml(p.group)}</b><span>${state}${p.light ? ' <span class="warn-t">軽め？</span>' : ""}</span></div>`;
     })
     .join("");
-  return `<div class="card">${rows}<div class="sub" style="margin-top:6px">同じ部位の前回と今回の、推定1RMの変化から、あなたの回復の速さを調べています。標準より早く回復している部位は、時間を短く、回復しきれていない部位は、長くします（最大±20%）。記録が増えるほど、確かになります。「組」は、比べられた記録の数です。</div></div>`;
+  const lightNote = d.personalRecovery.some((p) => p.light) ? `<div class="sub" style="margin-top:6px"><b class="warn-t">軽め？</b>は、ほとんどの日で、セットごとの回数が落ちず、自己ベストも更新していない部位です。重量が軽く、筋肉への刺激が足りていない可能性があります（毎回、余裕を残して同じ回数で終えていないか、確認してください）。</div>` : "";
+  return `<div class="card">${rows}<div class="sub" style="margin-top:6px">同じ部位の前回と今回の、推定1RMの変化から、あなたの回復の速さを調べています。標準より早く回復している部位は、時間を短く、回復しきれていない部位は、長くします（最大±20%）。きつく取り組んだ日（セットごとに回数が落ちた日、自己ベストを更新した日）の記録だけを使い、軽い日は、判断に使いません。記録が増えるほど、確かになります。「組」は、比べられた記録の数です。</div>${lightNote}</div>`;
 }
 
 // ---------------------------------------------------------------- tabs
