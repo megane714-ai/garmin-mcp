@@ -1,0 +1,102 @@
+/**
+ * Personal recovery times, worked out from the person's own records (no AI).
+ *
+ * For each muscle group, every pair of consecutive sessions gives a gap (days) and the change of the estimated 1RM of the exercises
+ * that were done in both. If the standard recovery time is right, sessions that came earlier than it should show a drop against
+ * sessions that came after it. If they do not, the muscle recovers faster than the standard assumes; if even the rested sessions
+ * drop, it recovers slower. The factor moves only a little (0.8 to 1.2), and only as far as the number of pairs supports.
+ * It is a tendency from noisy data (sleep, progress and so on also change the numbers), so it is shown with its basis.
+ */
+
+import { bestE1rm } from "./insights";
+import { baseNeedHours } from "./recovery";
+import { groupOfExercise, type GroupOverrides, type StoredWorkout } from "./weekly-report";
+
+export interface PersonalRecovery {
+  group: string;
+  /** Pairs of consecutive sessions that could be compared. */
+  pairs: number;
+  /** Pairs that came earlier than the standard time, and the mean change of the 1RM (a fraction, 0.02 = +2%). */
+  early: { n: number; mean: number };
+  rested: { n: number; mean: number };
+  /** 1 = standard. Applied to the recovery time. */
+  factor: number;
+  status: "adjusted" | "standard" | "insufficient";
+  /** A typical session's sets, for showing hours. */
+  typicalSets: number;
+}
+
+const MIN_EACH = 5;
+const day = (d: string): number => Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 86400000);
+const mean = (xs: number[]): number => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+const median = (xs: number[]): number => {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)]!;
+};
+
+interface Session {
+  date: string;
+  sets: number;
+  e1: Map<string, number>;
+}
+
+function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: GroupOverrides): Session[] {
+  const byDate = new Map<string, Session>();
+  for (const w of workouts) {
+    for (const e of w.exercises) {
+      if (groupOfExercise(e.exercise, e.category, overrides) !== group) continue;
+      const sets = e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
+      if (!sets) continue;
+      const cur = byDate.get(w.date) ?? { date: w.date, sets: 0, e1: new Map<string, number>() };
+      cur.sets += sets;
+      const e1 = bestE1rm(e.sets);
+      if (e1 !== null) cur.e1.set(e.exercise, Math.max(cur.e1.get(e.exercise) ?? 0, e1));
+      byDate.set(w.date, cur);
+    }
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], overrides: GroupOverrides, today: string): PersonalRecovery[] {
+  return groups.map((group) => {
+    const sessions = sessionsOfGroup(workouts.filter((w) => w.date <= today), group, overrides);
+    const early: number[] = [];
+    const rested: number[] = [];
+    for (let i = 1; i < sessions.length; i++) {
+      const a = sessions[i - 1]!;
+      const b = sessions[i]!;
+      const gapDays = day(b.date) - day(a.date);
+      if (a.sets < 3 || gapDays < 1 || gapDays > 10) continue;
+      const changes: number[] = [];
+      for (const [name, e1a] of a.e1) {
+        const e1b = b.e1.get(name);
+        if (e1b !== undefined && e1a > 0) changes.push(Math.max(-0.25, Math.min(0.25, e1b / e1a - 1)));
+      }
+      if (!changes.length) continue;
+      const change = mean(changes);
+      (gapDays * 24 < baseNeedHours(group, a.sets) * 0.9 ? early : rested).push(change);
+    }
+    const typicalSets = Math.round(median(sessions.map((s) => s.sets)));
+    const base = { group, pairs: early.length + rested.length, early: { n: early.length, mean: mean(early) }, rested: { n: rested.length, mean: mean(rested) }, typicalSets };
+    let factor = 1;
+    if (rested.length >= 6 && mean(rested) <= -0.03) {
+      // even the rested sessions drop: the muscle needs longer
+      factor = 1 + 0.15 * Math.min(1, rested.length / 12);
+    } else if (early.length >= MIN_EACH && rested.length >= MIN_EACH) {
+      const diff = mean(early) - mean(rested);
+      const weight = Math.min(1, (early.length + rested.length) / 24);
+      // the standard expects the early sessions to drop; if they do not, the muscle recovers faster
+      if (diff >= 0) factor = 1 - 0.2 * weight;
+      else if (diff >= -0.015) factor = 1 - 0.1 * weight;
+    } else {
+      return { ...base, factor: 1, status: "insufficient" as const };
+    }
+    factor = Math.round(Math.max(0.8, Math.min(1.2, factor)) * 100) / 100;
+    return { ...base, factor, status: factor === 1 ? ("standard" as const) : ("adjusted" as const) };
+  });
+}
+
+/** The factors as a map, for estimateRecovery. */
+export const factorsOf = (list: PersonalRecovery[]): Record<string, number> => Object.fromEntries(list.map((p) => [p.group, p.factor]));
+// ---- END OF recovery-personal.ts ----
