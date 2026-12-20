@@ -26,7 +26,7 @@ import {
   manualId,
   MANUAL_GROUPS,
   mergeManualWorkout,
-  nextMondayAfter,
+  nextWeekStart,
   parseGymLines,
   placementOf,
   renderNextWeekPlan,
@@ -78,7 +78,7 @@ const BODYCOMP_KEY = "tg:bodycomp"; // + ":" + date: one waiting record per meas
 const BODYCOMP_LOCK = "tg:bodycomp-lock";
 const LAST_UPDATE_KEY = "tg:last-update-id";
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
-const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+const WEEK_ORDER = [0, 1, 2, 3, 4, 5, 6];
 const GROUP_CHOICES = MANUAL_GROUPS; // 胸 背中 肩 脚 二頭筋 三頭筋 腹 その他
 
 export function makeTgCall(token: string, fetchImpl: typeof fetch = fetch): TgCall {
@@ -366,7 +366,7 @@ interface PlanState {
 
 async function planState(ctx: Ctx): Promise<PlanState> {
   const today = japanTime(ctx.now).date;
-  const weekStart = nextMondayAfter(today);
+  const weekStart = nextWeekStart(today);
   const old = await loadPlanWeek(ctx.kv);
   const saved = await effectiveWeek(ctx.kv, weekStart, old);
   const routine = await loadRoutine(ctx.kv);
@@ -577,10 +577,10 @@ export async function notifyDigest(env: BotEnv, kv: KvLike, now: Date, call?: Tg
 
 const PLAN_NOTICE_KEY = "tg:planupd";
 
-/** The Monday of the week, so a suggestion is sent once a week at most. */
+/** The Sunday of the week, so a suggestion is sent once a week at most. */
 const weekKey = (date: string): string => {
   const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  d.setUTCDate(d.getUTCDate() - d.getUTCDay());
   return d.toISOString().slice(0, 10);
 };
 
