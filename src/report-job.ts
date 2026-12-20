@@ -33,7 +33,7 @@ import {
   composeGoalReview,
   loadPlanWeek,
   loadRoutine,
-  nextMondayAfter,
+  nextWeekStart,
   shiftDate,
   saveRoutine,
   cleanBusy,
@@ -426,7 +426,7 @@ export async function gatherFacts(env: ReportJobEnv, now: Date): Promise<ReportF
     manualLogs: await loadManualLogs(kv, start),
     goals: await loadGoals(kv),
     targets: await loadGroupTargets(kv),
-    planWeek: await effectiveWeek(kv, nextMondayAfter(today), await loadPlanWeek(kv)),
+    planWeek: await effectiveWeek(kv, nextWeekStart(today), await loadPlanWeek(kv)),
     planRoutine: await loadRoutine(kv),
     placement: await loadGroupPlacement(kv),
   });
@@ -445,7 +445,7 @@ export async function gatherDailyFacts(env: ReportJobEnv, now: Date): Promise<Da
   const jst = japanTime(now);
   const date = jst.hour >= 12 ? jst.date : addDays(jst.date, -1);
   const weekday = new Date(`${date}T00:00:00Z`).getUTCDay(); // 0 = Sunday
-  const weekStart = addDays(date, -((weekday + 6) % 7)); // Monday
+  const weekStart = addDays(date, -weekday); // Sunday
   const all = await loadWorkoutsNamed(kv, addDays(weekStart, -7 - HISTORY_DAYS));
   const [recovery, body] = await Promise.all([collectDailyRecovery(env, jst.date), collectBody(env)]);
   await keepCondition(kv, jst.date, recovery, now);
@@ -539,7 +539,7 @@ async function prepareOne(env: ReportJobEnv, now: Date, kind: ReportKind): Promi
 /** The weekly report ends with next week's plans (to check, and to fill in what is missing). */
 async function scheduleBlock(kv: KvLike, now: Date): Promise<string> {
   try {
-    const start = nextMondayAfter(japanTime(now).date);
+    const start = nextWeekStart(japanTime(now).date);
     const days = await weekDigest(kv, start);
     const open = days.filter((d) => !d.confirmed).length;
     const names = ["日", "月", "火", "水", "木", "金", "土"];
@@ -817,7 +817,7 @@ ${aliasForm}`,
   );
 }
 
-const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+const WEEK_ORDER = [0, 1, 2, 3, 4, 5, 6]; // Sunday first
 const WEEKDAY_NAMES = ["日", "月", "火", "水", "木", "金", "土"];
 
 /** One row per weekday, side by side: the three time slots as toggles. */
@@ -864,7 +864,7 @@ async function targetsPage(kv: KvLike, text = ""): Promise<Response> {
   }).join("");
   return page(
     "部位ごとの週間目標",
-    `${note(text)}<p>各部位を、1週間（月曜から）に何セットやるか、そのうち家とジムで何回に分けてやるかを決めます。日報と週報で進み具合を表示し、来週の予定にも使います。筋肥大の目安は、1部位あたり週10〜20セットです。複数回にすると、セット数を回数で割って、別の日に入れます。初期値は、脚はジム1回、胸は家2回とジム1回、背中は家1回とジム1回、肩・二頭筋・三頭筋は家1回です。</p>
+    `${note(text)}<p>各部位を、1週間（日曜から）に何セットやるか、そのうち家とジムで何回に分けてやるかを決めます。日報と週報で進み具合を表示し、来週の予定にも使います。筋肥大の目安は、1部位あたり週10〜20セットです。複数回にすると、セット数を回数で割って、別の日に入れます。初期値は、脚はジム1回、胸は家2回とジム1回、背中は家1回とジム1回、肩・二頭筋・三頭筋は家1回です。</p>
 <form method="post" action="/report/targets">${rows}
 ${PASSWORD_FIELD}
 <button type="submit">保存する</button>
