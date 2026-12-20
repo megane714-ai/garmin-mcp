@@ -11,7 +11,7 @@ import {
   groupProgress,
   loadGoals,
   loadGroupTargets,
-  nextMondayAfter,
+  nextWeekStart,
   saveGoals,
   saveGroupTargets,
   shiftDate,
@@ -139,22 +139,22 @@ export function suggestGoals(opts: {
   body: BodyNow | null;
 }): GoalSuggestion[] {
   const { today, goals, targets, body } = opts;
-  const start = nextMondayAfter(today);
+  const start = nextWeekStart(today);
   const out: GoalSuggestion[] = [];
   const sessions = Math.max(2, Math.min(6, Math.round(opts.sessionsPerWeek) || 4));
   const targetLine = EXPECTED_GROUPS.map((g) => `${g}${Number.isInteger(targets[g]) && targets[g]! > 0 ? targets[g] : defaultTargetOf(g)}`).join("・");
 
   // a short goal is replaced only when it has ended or ends within a day or two, so a goal the person set for this week is never overwritten midweek
   if (!hasActive(goals.short, shiftDate(today, 2))) {
-    // made midweek: from today to Sunday; made on a Sunday: next Monday's week
+    // made midweek: from today to Saturday; made on a Saturday: next week (Sunday to Saturday)
     const weekday = new Date(`${today}T00:00:00Z`).getUTCDay(); // 0 = Sunday
-    const partial = weekday !== 0 && !hasActive(goals.short, today);
+    const partial = weekday !== 6 && !hasActive(goals.short, today);
     const from = partial ? today : start;
-    const to = partial ? shiftDate(today, 7 - weekday) : shiftDate(start, 6);
+    const to = partial ? shiftDate(today, 6 - weekday) : shiftDate(start, 6);
     out.push({
       level: "short",
-      reason: partial ? "今週の残り（今日から日曜まで）の目標を、自動で設定します。" : "来週（月曜から日曜まで）の目標を、自動で設定します。",
-      goal: { title: `${partial && weekday !== 1 ? "今週の残り：" : ""}週${sessions}回の筋トレと、各部位の目標セットの達成`, details: `部位ごとの週のセット数：${targetLine}`, startDate: from, endDate: to, sessionsPerWeek: sessions },
+      reason: partial ? "今週の残り（今日から土曜まで）の目標を、自動で設定します。" : "来週（日曜から土曜まで）の目標を、自動で設定します。",
+      goal: { title: `${partial && weekday !== 0 ? "今週の残り：" : ""}週${sessions}回の筋トレと、各部位の目標セットの達成`, details: `部位ごとの週のセット数：${targetLine}`, startDate: from, endDate: to, sessionsPerWeek: sessions },
     });
   }
   // The middle goal is no longer suggested here: home.ts makes it from the long goal (a numeric checkpoint), see midgoal.ts.
@@ -251,7 +251,7 @@ export async function applyGoalSuggestions(kv: KvLike, levels: GoalLevel[]): Pro
   return n;
 }
 
-/** Sets the short goal for now (today to Sunday, or next week when today is Sunday), replacing the current short goal. Used by the "目標" button. */
+/** Sets the short goal for now (today to Saturday, or next week when today is Saturday), replacing the current short goal. Used by the "目標" button. */
 export async function resetShortGoal(kv: KvLike, all: StoredWorkout[], today: string): Promise<Goal> {
   const goals = await loadGoals(kv);
   const targets = await loadGroupTargets(kv);
@@ -263,7 +263,7 @@ export async function resetShortGoal(kv: KvLike, all: StoredWorkout[], today: st
 
 /** The 6-month goal worked out from a high-accuracy body composition: body fat down to the "abs show" range while the muscle grows a little. */
 export function longGoalFromBodyComp(record: BodyComp, today: string, sessionsPerWeek: number): GoalSuggestion {
-  const start = nextMondayAfter(today);
+  const start = nextWeekStart(today);
   const toVisible = distanceToBodyFat({ ...record, leanMassKg: record.leanMassKg + 1 }, ABS_VISIBLE_PERCENT);
   const target = toVisible.targetWeightKg;
   const sessions = Math.max(2, Math.min(6, Math.round(sessionsPerWeek) || 4));
