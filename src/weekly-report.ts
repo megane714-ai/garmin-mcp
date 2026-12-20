@@ -792,7 +792,7 @@ export const DEFAULT_ROUTINE: BusyMap = {
 };
 
 export interface PlanWeek {
-  /** Monday (YYYY-MM-DD) of the week this was declared for. */
+  /** Sunday (YYYY-MM-DD) of the week this was declared for. */
   weekStart: string;
   busy: BusyMap;
   /** Weekdays the person may go to the gym. */
@@ -869,13 +869,13 @@ export function shiftDate(date: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** The first Monday after the given date (a report written on a Monday plans the Monday a week later). */
-export function nextMondayAfter(date: string): string {
+/** The first Sunday after the given date: the weeks run Sunday to Saturday (a report written on a Saturday plans the week that starts the next day). */
+export function nextWeekStart(date: string): string {
   const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
-  return shiftDate(date, ((8 - weekday) % 7) || 7);
+  return shiftDate(date, 7 - weekday);
 }
 
-const dayOffset = (weekday: number): number => (weekday + 6) % 7; // Monday = 0
+const dayOffset = (weekday: number): number => weekday; // Sunday = 0
 const WANTED_TRAINING_DAYS = 4;
 /** Home days are Train A (push) or Train B (pull); shoulders and abs are short extras that go on any home day. */
 const ROLE_OF_GROUP: Record<string, "A" | "B"> = { 胸: "A", 三頭筋: "A", 背中: "B", 二頭筋: "B", 前腕: "B" };
@@ -910,12 +910,12 @@ export function buildNextWeekPlan(today: string, saved: PlanWeek | null, routine
   if (Number.isNaN(new Date(`${today}T00:00:00Z`).getTime())) {
     return { weekStart: "", weekEnd: "", source: "routine", days: [], unassigned: [...EXPECTED_GROUPS], notes: ["日付が読み取れないため、来週の予定は立てていません。"] };
   }
-  const weekStart = nextMondayAfter(today);
+  const weekStart = nextWeekStart(today);
   const declared = saved !== null && saved.weekStart === weekStart;
   const busy = declared ? cleanBusy(saved!.busy) : cleanBusy(routine);
   const plan: NextWeekPlan = { weekStart, weekEnd: shiftDate(weekStart, 6), source: declared ? "declared" : "routine", days: [], unassigned: [], notes: [] };
   const free = (weekday: number): Slot[] => SLOTS.filter((s) => !busy[String(weekday)]!.includes(s));
-  const weekdays = [1, 2, 3, 4, 5, 6, 0];
+  const weekdays = [0, 1, 2, 3, 4, 5, 6];
   const usable = weekdays.filter((d) => free(d).length > 0);
   const gymWanted = Math.max(1, ...EXPECTED_GROUPS.map((g) => placementOf(placement, g).gym));
   const inferred = declared ? [] : inferGymDays(recent, today, gymWanted);
@@ -1407,7 +1407,7 @@ export interface DailyFacts {
   records: RecordEntry[];
   week: { start: string; sessionsSoFar: number; setsSoFar: number; volumeKgSoFar: number; previousWeekVolumeKg: number; previousWeekSessions: number };
   goals: GoalStatus[];
-  /** Each muscle group's sets this week (Monday to the reported day) against its weekly target. */
+  /** Each muscle group's sets this week (Sunday to the reported day) against its weekly target. */
   weekGroups: GroupProgress[];
   recovery: Record<string, unknown> | null;
   body: Record<string, unknown> | null;
