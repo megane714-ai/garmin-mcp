@@ -260,7 +260,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
   for (const w of [...withWarmups].sort((a, b) => a.date.localeCompare(b.date))) for (const e of w.exercises) warmupCounts[e.exercise] = warmupCount(e.sets, settings[e.exercise]);
   const split = splitMixedWorkouts(named, overrides);
   const weekStart = sundayOf(today);
-  const personalRecovery = analyzeRecovery(split, EXPECTED_GROUPS, overrides, today);
+  const personalRecovery = analyzeRecovery(split, EXPECTED_GROUPS, overrides, today, settings);
   const advice = adviseExercises(split.filter((w) => w.date >= shiftDate(today, -60)), settings, today);
   const result: Data = {
     today,
@@ -556,7 +556,11 @@ function personalRecoveryCard(d: Data): string {
     })
     .join("");
   const lightNote = d.personalRecovery.some((p) => p.light) ? `<div class="sub" style="margin-top:6px"><b class="warn-t">軽め？</b>は、ほとんどの日で、セットごとの回数が落ちず、自己ベストも更新していない部位です。重量が軽く、筋肉への刺激が足りていない可能性があります（毎回、余裕を残して同じ回数で終えていないか、確認してください）。</div>` : "";
-  return `<div class="card">${rows}<div class="sub" style="margin-top:6px">同じ部位の前回と今回の、推定1RMの変化から、あなたの回復の速さを調べています。標準より早く回復している部位は、時間を短く、回復しきれていない部位は、長くします（最大±20%）。きつく取り組んだ日（セットごとに回数が落ちた日、自己ベストを更新した日）の記録だけを使い、軽い日は、判断に使いません。記録が増えるほど、確かになります。「組」は、比べられた記録の数です。</div>${lightNote}</div>`;
+  const unconfirmed = [...new Set(d.personalRecovery.flatMap((p) => p.unconfirmed))];
+  const unconfirmedNote = unconfirmed.length
+    ? `<div class="card warn" style="margin-top:8px"><b>レストポーズの使用を、確認していない種目：${unconfirmed.length}件</b><div class="sub">${escapeHtml(unconfirmed.slice(0, 6).join("、"))}${unconfirmed.length > 6 ? `　ほか${unconfirmed.length - 6}件` : ""}。レストポーズは、回数の読み方が変わるため、確認するまで、回復の調整には使いません。ホームの「確認」（またはTelegramの質問）に、答えてください。</div></div>`
+    : "";
+  return `${unconfirmedNote}<div class="card">${rows}<div class="sub" style="margin-top:6px">同じ部位の前回と今回の、推定1RMの変化から、あなたの回復の速さを調べています。標準より早く回復している部位は、時間を短く、回復しきれていない部位は、長くします（最大±20%）。きつく取り組んだ日（セットごとに回数が落ちた日、自己ベストを更新した日）の記録だけを使い、軽い日は、判断に使いません。記録が増えるほど、確かになります。「組」は、比べられた記録の数です。</div>${lightNote}</div>`;
 }
 
 // ---------------------------------------------------------------- tabs
