@@ -98,12 +98,14 @@ export async function latestCondition(kv: KvLike, today: string, shift: (d: stri
 
 // ---------------------------------------------------------------- muscle recovery estimate
 
-/** Helping muscles: how much of a set counts for them. */
+/** Helping muscles: how much of a set counts for them (as a mild extra fatigue, never as a full session of their own). */
 const HELPERS: Record<string, Record<string, number>> = {
-  胸: { 三頭筋: 0.5, 肩: 0.4 },
-  肩: { 三頭筋: 0.3 },
-  背中: { 二頭筋: 0.5 },
+  胸: { 三頭筋: 0.3, 肩: 0.2 },
+  肩: { 三頭筋: 0.2 },
+  背中: { 二頭筋: 0.3 },
 };
+/** The most a helping muscle's recovery can be lowered by fresh helping work (percentage points). */
+const HELPER_MAX_PENALTY = 30;
 
 export interface MuscleRecovery {
   group: string;
@@ -129,21 +131,22 @@ export function estimateRecovery(
   condition: Condition | null,
   overrides: GroupOverrides = {},
 ): MuscleRecovery[] {
-  // load per group per day
+  // load per group per day: the muscle's own sets, and (separately) the sets it only helped with
   const load = new Map<string, Map<string, number>>();
+  const help = new Map<string, Map<string, number>>();
+  const addTo = (map: Map<string, Map<string, number>>, group: string, date: string, n: number): void => {
+    const days = map.get(group) ?? new Map<string, number>();
+    days.set(date, (days.get(date) ?? 0) + n);
+    map.set(group, days);
+  };
   for (const w of workouts) {
     if (w.date > today) continue;
     for (const e of w.exercises) {
       const sets = e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
       if (!sets) continue;
       const primary = groupOfExercise(e.exercise, e.category, overrides);
-      const add = (group: string, n: number): void => {
-        const days = load.get(group) ?? new Map<string, number>();
-        days.set(w.date, (days.get(w.date) ?? 0) + n);
-        load.set(group, days);
-      };
-      add(primary, sets);
-      for (const [g, f] of Object.entries(HELPERS[primary] ?? {})) add(g, sets * f);
+      addTo(load, primary, w.date, sets);
+      for (const [g, f] of Object.entries(HELPERS[primary] ?? {})) addTo(help, g, w.date, sets * f);
     }
   }
   // a poor night, a low Body Battery or a low HRV slows recovery a little
@@ -156,13 +159,30 @@ export function estimateRecovery(
   return groups.map((group) => {
     const days = load.get(group);
     const dates = days ? [...days.keys()].sort() : [];
-    const last = dates[dates.length - 1] ?? null;
-    if (!last || dayNumber(today) - dayNumber(last) > 10) return { group, lastDate: last, daysSince: last ? dayNumber(today) - dayNumber(last) : null, sets: 0, needHours: 0, percent: 100, state: "untrained" as const };
-    const sets = Math.round((days!.get(last) ?? 0) * 10) / 10;
-    const needHours = Math.min(96, Math.max(48, 36 + 6 * sets)) * slow;
-    const daysSince = dayNumber(today) - dayNumber(last);
-    const hoursSince = Math.max(0, daysSince * 24 + (hourNow - 18)); // sessions are usually in the evening
-    const percent = Math.min(100, Math.round((hoursSince / needHours) * 100));
+    let last = dates[dates.length - 1] ?? null;
+    const direct = last !== null && dayNumber(today) - dayNumber(last) <= 10;
+    let sets = direct ? Math.round((days!.get(last!) ?? 0) * 10) / 10 : 0;
+    let needHours = direct ? Math.min(96, Math.max(48, 36 + 6 * sets)) * slow : 0;
+    let percent = 100;
+    if (direct) {
+      const hoursSince = Math.max(0, (dayNumber(today) - dayNumber(last!)) * 24 + (hourNow - 18)); // sessions are usually in the evening
+      percent = Math.min(100, Math.round((hoursSince / needHours) * 100));
+    }
+    // fresh helping work lowers the figure a little (it is not a session of the muscle itself)
+    const hDays = help.get(group);
+    const hDates = hDays ? [...hDays.keys()].sort() : [];
+    const hLast = hDates[hDates.length - 1] ?? null;
+    let penalty = 0;
+    if (hLast) {
+      const hSets = hDays!.get(hLast) ?? 0;
+      const hHours = Math.max(0, (dayNumber(today) - dayNumber(hLast)) * 24 + (hourNow - 18));
+      const left = Math.max(0, 1 - hHours / Math.min(60, Math.max(36, 24 + 6 * hSets)));
+      penalty = Math.round(HELPER_MAX_PENALTY * left * Math.min(1, hSets / 6));
+      if (!direct && penalty > 0) last = hLast;
+    }
+    if (!direct && penalty === 0) return { group, lastDate: last, daysSince: last ? dayNumber(today) - dayNumber(last) : null, sets: 0, needHours: 0, percent: 100, state: "untrained" as const };
+    percent = Math.max(0, percent - penalty);
+    const daysSince = dayNumber(today) - dayNumber(last!);
     return { group, lastDate: last, daysSince, sets, needHours: Math.round(needHours), percent, state: percent >= 90 ? "ready" : percent >= 60 ? "recovering" : "fresh_work" };
   });
 }
