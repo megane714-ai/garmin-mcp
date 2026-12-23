@@ -11,6 +11,7 @@ import { cleanBusy, loadRoutine, savePlanWeek, shiftDate, SLOT_LABEL, SLOTS, typ
 import type { KvLike } from "./weekly-report";
 
 export const MAX_ITEMS_PER_DAY = 5;
+const GYM_WORDS = /体育館|ジム/;
 
 export interface CalItem {
   /** "HH:MM" or "" */
@@ -205,7 +206,7 @@ export async function weekFromCalendar(kv: KvLike, weekStart: string, routine?: 
     const v = dayView(months[date.slice(0, 7)] ?? {}, base, date, recurring);
     const wd = weekdayOfDate(date);
     busy[String(wd)] = v.busy;
-    if (v.gym) gymDays.push(wd);
+    if (v.gym || v.items.some((it) => GYM_WORDS.test(it.text))) gymDays.push(wd); // a memo such as "体育館" counts as a gym day
   }
   return { weekStart, busy: cleanBusy(busy), gymDays };
 }
