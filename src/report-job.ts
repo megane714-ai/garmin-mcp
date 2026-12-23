@@ -17,7 +17,8 @@ import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { appPage, ensureBrief, handleHome, sessionCookie, sessionValid } from "./home";
-import { extractCondition, hasCondition, saveCondition } from "./recovery";
+import { briefIsStale } from "./coach";
+import { extractCondition, hasCondition, latestCondition, saveCondition } from "./recovery";
 import { autoBackup } from "./backup";
 import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
 import { unclassifiedDetails, unclassifiedExercises, applyGoalSuggestions, applyTargetSuggestions, loadSuggestions, makeSuggestions, renderSuggestions } from "./auto-suggest";
@@ -651,6 +652,22 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
     }
   } catch {
     // a courtesy message: the job goes on
+  }
+  // today's word was written before the night's data arrived (or the data changed since): write it again, at most 3 times a day, 30 minutes apart
+  try {
+    const kv = env.OAUTH_KV as unknown as KvLike;
+    const date = japanTime(now).date;
+    const condition = await latestCondition(kv, date, shiftDate);
+    if (condition && condition.date === date && (await briefIsStale(kv, date, condition))) {
+      const key = `coach:brief-redo:${date}`;
+      const [count, last] = ((await kv.get(key)) ?? "0|0").split("|").map(Number) as [number, number];
+      if (count < 3 && now.getTime() - last > 30 * 60 * 1000) {
+        await kv.put(key, `${count + 1}|${now.getTime()}`, { expirationTtl: 86400 });
+        await ensureBrief(env, kv, now, true);
+      }
+    }
+  } catch {
+    // a courtesy: the job goes on
   }
   // the backup file to Telegram, every 7 days at night
   try {
