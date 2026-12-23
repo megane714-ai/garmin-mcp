@@ -271,10 +271,10 @@ export const conditionStamp = (c: { date?: unknown; sleepScore?: unknown; bodyBa
 const stampKey = (date: string): string => `coach:brief-cond:${date}`;
 
 /** True when today's word was written from other body data than what the app shows now (it is written again). */
-export async function briefIsStale(kv: KvLike, date: string, current: { date?: unknown; sleepScore?: unknown; bodyBatteryWake?: unknown; hrv?: unknown } | null): Promise<boolean> {
+export async function briefIsStale(kv: KvLike, date: string, current: { date?: unknown; sleepScore?: unknown; bodyBatteryWake?: unknown; hrv?: unknown } | null, plan = ""): Promise<boolean> {
   if (!(await loadBrief(kv, date))) return false;
   const stamp = await kv.get(stampKey(date));
-  return stamp !== conditionStamp(current);
+  return stamp !== `${conditionStamp(current)}#${plan}`;
 }
 
 const RULES = [
@@ -303,14 +303,14 @@ export function briefPrompts(ctx: CoachContext): { system: string; user: string 
 }
 
 /** Writes today's word with the AI and keeps it. Returns the text (null when the AI is not available). */
-export async function generateBrief(env: LlmEnv, kv: KvLike, ctx: CoachContext, call: typeof askAi = askAi): Promise<string | null> {
+export async function generateBrief(env: LlmEnv, kv: KvLike, ctx: CoachContext, call: typeof askAi = askAi, plan = ""): Promise<string | null> {
   try {
     const { system, user } = briefPrompts(ctx);
     const { text } = await call(env, system, user);
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 400);
     if (!clean) return null;
     await kv.put(briefKey(ctx.date), clean, { expirationTtl: 3 * 86400 });
-    await kv.put(stampKey(ctx.date), conditionStamp(ctx.condition as { date?: unknown } | null), { expirationTtl: 3 * 86400 });
+    await kv.put(stampKey(ctx.date), `${conditionStamp(ctx.condition as { date?: unknown } | null)}#${plan}`, { expirationTtl: 3 * 86400 });
     return clean;
   } catch {
     return null;
