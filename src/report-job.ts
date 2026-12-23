@@ -16,7 +16,7 @@
 import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
-import { appPage, ensureBrief, handleHome, sessionCookie, sessionValid } from "./home";
+import { appPage, ensureBrief, handleHome, planStamp, sessionCookie, sessionValid } from "./home";
 import { briefIsStale } from "./coach";
 import { extractCondition, hasCondition, latestCondition, saveCondition } from "./recovery";
 import { autoBackup } from "./backup";
@@ -658,7 +658,7 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
     const kv = env.OAUTH_KV as unknown as KvLike;
     const date = japanTime(now).date;
     const condition = await latestCondition(kv, date, shiftDate);
-    if (condition && condition.date === date && (await briefIsStale(kv, date, condition))) {
+    if (await briefIsStale(kv, date, condition, await planStamp(kv, date))) {
       const key = `coach:brief-redo:${date}`;
       const [count, last] = ((await kv.get(key)) ?? "0|0").split("|").map(Number) as [number, number];
       if (count < 3 && now.getTime() - last > 30 * 60 * 1000) {
