@@ -59,7 +59,12 @@ export interface ExerciseSetting {
   wuAsked?: boolean;
   /** 0 = no warm-up sets for this exercise (nothing is skipped). Not set = found automatically. */
   warmupSets?: number;
+  /** How many sessions in a row (at the same weight) must reach the top of the rep range before the weight goes up (1 to 4). Not set = DEFAULT_CONFIRM_SESSIONS. */
+  confirmSessions?: number;
 }
+
+/** A weight-up needs this many sessions in a row at the same weight with every set at the top of the rep range (so a weight that was just raised is confirmed first). */
+export const DEFAULT_CONFIRM_SESSIONS = 2;
 export type ExerciseSettings = Record<string, ExerciseSetting>;
 
 export const DEFAULT_REP_MIN = 8;
@@ -509,6 +514,17 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     const reps = repsAt(last.sets, weight);
     const fewest = Math.min(...reps);
     const allAtTop = reps.length >= 2 && reps.every((r) => r >= repMax);
+    // the sessions before the last one must have been at the top as well, at the same weight (bodyweight: no weight to confirm)
+    const confirm = Math.max(1, Math.min(4, Math.round(setting.confirmSessions ?? DEFAULT_CONFIRM_SESSIONS)));
+    const before = list.slice(-confirm, -1);
+    const confirmed =
+      weight === null ||
+      confirm <= 1 ||
+      (before.length === confirm - 1 &&
+        before.every((s) => {
+          const r = repsAt(s.sets, weight);
+          return workingWeight(s.sets) === weight && r.length >= 2 && r.every((x) => x >= repMax);
+        }));
 
     let action: Action;
     let next: number | null = weight;
@@ -533,6 +549,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "machine_max";
       target = `${weight}kgのまま、1回ごとの質を上げる`;
       reason = `${limitName}の上限（${cap}kg）で、全${reps.length}セットが${Math.max(repMax, MACHINE_MAX_REP_TOP)}回以上です。次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
+    } else if (allAtTop && !confirmed) {
+      action = "hold";
+      target = `全セット${repMax}回（同じ重量で、もう一度）`;
+      reason = `全${reps.length}セットが上限${repMax}回に届きました。重量を上げた直後や、1回だけ届いた場合は、同じ重量で確認します。${confirm}回続けて届いたら、+${step}kgにします。`;
     } else if (allAtTop) {
       action = "increase";
       next = weight === null ? null : round(weight + step, 2);
