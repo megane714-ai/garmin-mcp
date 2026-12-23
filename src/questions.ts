@@ -27,7 +27,8 @@ export interface ExerciseState {
 }
 
 export async function exerciseState(kv: KvLike, today: string): Promise<ExerciseState> {
-  const all = await loadWorkoutsNamedAll(kv, shiftDate(today, -21));
+  // 8 weeks are read so that the weight-up rule can see the sessions before the last one; only exercises done in the last 3 weeks are asked about
+  const all = await loadWorkoutsNamedAll(kv, shiftDate(today, -56));
   const settings = await loadExerciseSettings(kv);
   const workouts = stripWarmups(all, settings);
   const warmups = new Map<string, { count: number; weights: number[] }>();
@@ -40,7 +41,7 @@ export async function exerciseState(kv: KvLike, today: string): Promise<Exercise
   }
   const machineLike = new Set<string>();
   for (const w of workouts) if (w.source === "manual" || w.venue === "gym") for (const e of w.exercises) machineLike.add(e.exercise);
-  return { advice: adviseExercises(workouts, settings, today), settings, machineLike, warmups };
+  return { advice: adviseExercises(workouts, settings, today).filter((a) => a.lastDate >= shiftDate(today, -21)), settings, machineLike, warmups };
 }
 
 export type QuestionKind = "wu" | "rp" | "mx" | "hd";
