@@ -120,6 +120,9 @@ export interface Data {
   holds: { exercise: string; until: string }[];
   /** Weekdays declared for the gym this week (0 = Sunday), or null. */
   gymDays: number[] | null;
+  /** What the person's own plan says about the gym today / tomorrow: true, false, or null when no gym day is marked (the habit is used then). */
+  gymToday?: boolean | null;
+  gymTomorrow?: boolean | null;
   /** The month shown in the records tab (loaded only for that tab). */
   cal?: CalView | null;
   /** The plans of the week shown on the home screen (loaded only for that tab). */
@@ -178,7 +181,7 @@ export async function ensureWeather(kv: KvLike, today: string, refresh = false):
 
 /** Everything the coach is told, from the app's own data (the AI writes words only). */
 export function coachContext(d: Data, weather: Weather | null): CoachContext {
-  const gym = gymContext(d.named, d.today, d.gymDays);
+  const gym = gymContext(d.named, d.today, d.gymDays, d.gymTomorrow ?? null);
   const pick = packForTime(candidatePlans(d.named, d.recovery, d.progress, d.today), 60, gym);
   const weekday = ["日", "月", "火", "水", "木", "金", "土"][new Date(`${d.today}T00:00:00Z`).getUTCDay()]!;
   const c = d.condition;
@@ -200,6 +203,21 @@ export function coachContext(d: Data, weather: Weather | null): CoachContext {
   };
 }
 
+/** The person's own plan for the gym on a date: true/false when the week has gym days marked (or a memo naming the gym), else null. */
+async function gymDeclared(kv: KvLike, date: string, planWeek: Awaited<ReturnType<typeof loadPlanWeek>>): Promise<boolean | null> {
+  const w = await effectiveWeek(kv, sundayOf(date), planWeek);
+  if (!w || !w.gymDays.length) return null;
+  return w.gymDays.includes(new Date(`${date}T00:00:00Z`).getUTCDay());
+}
+
+/** A short fingerprint of today's plan (gym today / tomorrow, today's busy slots): when it changes, today's word from the coach is out of date. */
+export async function planStamp(kv: KvLike, today: string): Promise<string> {
+  const planWeek = await loadPlanWeek(kv);
+  const w = await effectiveWeek(kv, sundayOf(today), planWeek);
+  const busy = w?.busy[String(new Date(`${today}T00:00:00Z`).getUTCDay())] ?? [];
+  return [await gymDeclared(kv, today, planWeek), await gymDeclared(kv, shiftDate(today, 1), planWeek), busy.join(",")].join("/");
+}
+
 /** Writes today's word (once a day unless forced). Returns the text, or null when the AI is not available. */
 export async function ensureBrief(env: HomeEnv, kv: KvLike, now: Date, force = false, call?: typeof askAi): Promise<string | null> {
   const today = japanTime(now).date;
@@ -209,7 +227,7 @@ export async function ensureBrief(env: HomeEnv, kv: KvLike, now: Date, force = f
   }
   const d = await gather(kv, now);
   const weather = await ensureWeather(kv, today, force);
-  return generateBrief(env, kv, coachContext(d, weather), call);
+  return generateBrief(env, kv, coachContext(d, weather), call, await planStamp(kv, today));
 }
 
 export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Promise<Data> {
@@ -298,13 +316,15 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     assessment: assessBodyGoal(bodyBaseline(body, homeReadings, today), goals.long, today),
     coach: {
       brief: await loadBrief(kv, today),
-      briefStale: await briefIsStale(kv, today, condition),
+      briefStale: await briefIsStale(kv, today, condition, await planStamp(kv, today)),
       weather: await cachedWeather(kv, today),
       pending: (await loadProposals(kv)).filter((p) => p.status === "pending"),
       chat: (await loadChat(kv)).slice(-8),
       place: await loadPlace(kv),
     },
     gymDays: (await effectiveWeek(kv, weekStart, planWeek))?.gymDays ?? null,
+    gymToday: await gymDeclared(kv, today, planWeek),
+    gymTomorrow: await gymDeclared(kv, shiftDate(today, 1), planWeek),
     holds: Object.entries(settings).filter(([, v]) => v.holdUntil && v.holdUntil >= today).map(([exercise, v]) => ({ exercise, until: v.holdUntil! })),
   };
   // the middle goal: a checkpoint on the way to the long goal, made in code when there is none (or only the old text-only one), and judged on the real numbers
@@ -684,9 +704,9 @@ function suggestToday(d: Data, query: URLSearchParams): string {
   const asked = Number(query.get("min"));
   const minutes = MINUTE_CHOICES.includes(asked) ? asked : 60;
   const all = candidatePlans(shownWorkouts(d), d.recovery, d.progress, d.today);
-  const gym = gymContext(d.named, d.today, d.gymDays);
+  const gym = gymContext(d.named, d.today, d.gymDays, d.gymTomorrow ?? null);
   // Home and gym workouts are kept apart: the gym (about once a week) is recommended only on a gym day; otherwise only home workouts are packed into the time
-  const gymDay = isGymDayToday(d.named, d.today, d.gymDays);
+  const gymDay = isGymDayToday(d.named, d.today, d.gymDays, d.gymToday ?? null);
   const gymPlans = all.filter((c) => c.gym);
   const homePlans = all.filter((c) => !c.gym);
   const gymPick = gymDay ? gymPlans.find((c) => c.readiness >= 50) ?? gymPlans[0] : undefined;
