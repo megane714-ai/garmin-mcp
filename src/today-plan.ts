@@ -106,18 +106,20 @@ export interface GymContext {
 export const isGymWorkout = (w: StoredWorkout): boolean => w.source !== "manual" && (w.venue === "gym" || /体育館|ジム/.test(w.name));
 const weekdayOf = (d: string): number => new Date(`${d}T00:00:00Z`).getUTCDay();
 
-export function gymContext(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null): GymContext {
+/** `declaredTomorrow`: what the person's own plan says about tomorrow (true/false), or null when it says nothing; it wins over the habit. */
+export function gymContext(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null, declaredTomorrow: boolean | null = null): GymContext {
   const gymDates = [...new Set(named.filter(isGymWorkout).map((w) => w.date))];
   const day = (n: number): string => new Date((dayNumber(today) + n) * 86400000).toISOString().slice(0, 10);
   const yesterday = gymDates.includes(day(-1));
   const tomorrowDay = weekdayOf(day(1));
   const recent = gymDates.filter((d) => d <= today && dayNumber(today) - dayNumber(d) <= 56);
-  const tomorrow = recent.length >= 2 ? recent.filter((d) => weekdayOf(d) === tomorrowDay).length >= 2 : !!declaredGymDays?.includes(tomorrowDay);
+  const tomorrow = declaredTomorrow !== null ? declaredTomorrow : recent.length >= 2 ? recent.filter((d) => weekdayOf(d) === tomorrowDay).length >= 2 : !!declaredGymDays?.includes(tomorrowDay);
   return { yesterday, tomorrow };
 }
 
 /** Whether today is a gym day: declared for this week, or (when there are enough gym sessions on record) the same weekday as at least 2 of the gym sessions in the last 8 weeks. */
-export function isGymDayToday(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null): boolean {
+export function isGymDayToday(named: StoredWorkout[], today: string, declaredGymDays: number[] | null = null, declaredToday: boolean | null = null): boolean {
+  if (declaredToday !== null) return declaredToday; // the person's own plan wins over the habit (the gym day may have been moved)
   const todayDay = weekdayOf(today);
   if (declaredGymDays?.includes(todayDay)) return true;
   const gymDates = [...new Set(named.filter(isGymWorkout).map((w) => w.date))].filter((d) => d < today && dayNumber(today) - dayNumber(d) <= 56);
