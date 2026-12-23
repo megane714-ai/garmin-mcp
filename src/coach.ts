@@ -264,8 +264,22 @@ export async function loadBrief(kv: KvLike, date: string): Promise<string | null
   return (await kv.get(briefKey(date))) || null;
 }
 
+/** What the body data looked like when a word was written; if it has changed since, the word is out of date. */
+export const conditionStamp = (c: { date?: unknown; sleepScore?: unknown; bodyBatteryWake?: unknown; hrv?: unknown } | null): string =>
+  c ? [c.date, c.sleepScore, c.bodyBatteryWake, c.hrv].map((v) => (v === null || v === undefined ? "-" : String(v))).join("|") : "none";
+
+const stampKey = (date: string): string => `coach:brief-cond:${date}`;
+
+/** True when today's word was written from other body data than what the app shows now (it is written again). */
+export async function briefIsStale(kv: KvLike, date: string, current: { date?: unknown; sleepScore?: unknown; bodyBatteryWake?: unknown; hrv?: unknown } | null): Promise<boolean> {
+  if (!(await loadBrief(kv, date))) return false;
+  const stamp = await kv.get(stampKey(date));
+  return stamp !== conditionStamp(current);
+}
+
 const RULES = [
   "渡されたJSONの事実だけを使います。JSONにない数値・種目・日付は作らない。分からないことは、分からないと言う。",
+  "conditionのdateが、今日の日付（date）と違うときは、まだ今日の睡眠データが届いていません。「昨日のデータでは」と断り、今日の体の状態として断定しない。",
   "回復度（percent）は推定値です。断定せず、「目安」として扱う。",
   "睡眠・Body Battery・HRVが悪いときは、無理をさせず、重量や時間を控える案を出す。気温が低い日は、ウォームアップを念入りに、という程度の助言はよいが、医療的な助言はしない。",
   "ジムの前後（gym.yesterday / gym.tomorrow）は、胸・背中・脚を避け、休養か肩・腕・腹を短めにする。",
@@ -296,6 +310,7 @@ export async function generateBrief(env: LlmEnv, kv: KvLike, ctx: CoachContext, 
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 400);
     if (!clean) return null;
     await kv.put(briefKey(ctx.date), clean, { expirationTtl: 3 * 86400 });
+    await kv.put(stampKey(ctx.date), conditionStamp(ctx.condition as { date?: unknown } | null), { expirationTtl: 3 * 86400 });
     return clean;
   } catch {
     return null;
