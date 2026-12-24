@@ -55,7 +55,7 @@ export function questionFor(a: ExerciseAdvice, state: ExerciseState, today: stri
   if (state.warmups.has(a.exercise) && !setting.wuAsked && setting.warmupSets === undefined) return "wu";
   if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
   if (!setting.rpAsked && setting.style === undefined) return "rp";
-  if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && ladderFor(a.exercise) === null && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
+  if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && ladderFor(a.exercise, a.currentWeightKg) === null && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
   return null;
 }
 

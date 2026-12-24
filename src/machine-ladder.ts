@@ -27,7 +27,7 @@ const MACHINES: Machine[] = [
   { match: /アダクション/, ladder: plates(2.5, 0.6, 2.5, 12) },
   { match: /カーフ/, ladder: plates(8, 1, 5, 10) },
   { match: /チェストプレス/, ladder: plates(6, 1, 2.5, 8) },
-  { match: /シーテッド.?ロ[ーウ]/, ladder: plates(8, 1, 2.5, 12) },
+  { match: /シーテッド.?ロ[ーウ]|ローイングマシン/, ladder: plates(8, 1, 2.5, 12) },
   { match: /アブドミナル/, ladder: plates(2, 0.6, 2.5, 8) },
   { match: /^バック(エクステンション)?$/, ladder: plates(2, 0.8, 2.5, 8) },
 ];
@@ -35,11 +35,26 @@ const MACHINES: Machine[] = [
 /** Free weights and cable work with the same words in the name are not on the stacks. */
 const NOT_A_STACK = /ダンベル|バーベル|ケーブル|チューブ|ゴム|スミス|自重|ライン|ワンハンド/;
 
-/** The stack of the machine, or null when the name is not one of the gym machines. */
-export function ladderFor(name: string): number[] | null {
+const onLadder = (ladder: number[], weight: number): boolean => ladder.some((x) => Math.abs(x - weight) <= 0.15);
+
+/**
+ * The stack of the machine, or null when the name is not one of the gym machines.
+ * With the weight that was used: the stack is used only when the weight is one of its levels. Leg curl and leg extension share one machine and the
+ * watch names are easily swapped, so when the weight fits the other one's stack only, that stack is used. A weight on no stack means the table does not
+ * describe this machine (the advice then goes back to a plain step).
+ */
+export function ladderFor(name: string, weight?: number | null): number[] | null {
   if (NOT_A_STACK.test(name)) return null;
-  const found = MACHINES.find((m) => m.match.test(name.replace(/\s/g, "")));
-  return found ? found.ladder : null;
+  const clean = name.replace(/\s/g, "");
+  const found = MACHINES.find((m) => m.match.test(clean));
+  if (!found) return null;
+  if (weight === undefined || weight === null) return found.ladder;
+  if (onLadder(found.ladder, weight)) return found.ladder;
+  if (/レッグカール|レッグエクステンション/.test(clean)) {
+    const other = MACHINES.find((m) => m !== found && /レッグカール|レッグエクステンション/.test(m.match.source) && /レッグ/.test(m.match.source) && m.match.source !== found.match.source);
+    if (other && onLadder(other.ladder, weight)) return other.ladder;
+  }
+  return null;
 }
 
 /** The first level heavier than the weight, or null at (or above) the top. */

@@ -514,7 +514,7 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     const repMax = setting.repMax ?? defaultMax;
     const weight = workingWeight(last.sets);
     // a gym machine with a known weight stack: the weight-up is the next level, and the top level is its limit
-    const ladder = machineNames.has(name) ? ladderFor(name) : null;
+    const ladder = machineNames.has(name) ? ladderFor(name, weight) : null;
     const stackUp = ladder && weight !== null ? levelAbove(ladder, weight) : null;
     const step = setting.incrementKg ?? (stackUp !== null && weight !== null ? round(stackUp - weight, 2) : DEFAULT_INCREMENT_KG);
     // the heaviest home dumbbells (the second pair) are 40 kg each: above that the load cannot go up, so the reps are stretched like on a machine at its limit
