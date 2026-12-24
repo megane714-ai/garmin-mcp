@@ -7,6 +7,8 @@
  *  - the prompt for the AI (Gemini or Claude) and a plain-text report used if the AI is unavailable.
  */
 
+import { ladderFor, levelAbove } from "./machine-ladder";
+
 // ---------------------------------------------------------------- Types
 
 export interface KvLike {
@@ -497,6 +499,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     }
   }
 
+  // exercises done at the gym (typed in by hand or recorded there): only those can be on a machine's weight stack
+  const machineNames = new Set<string>();
+  for (const raw of workouts) if (raw.source === "manual" || raw.venue === "gym") for (const e of cleanWorkout(raw).workout.exercises) machineNames.add(e.exercise);
+
   const result: ExerciseAdvice[] = [];
   for (const [name, list] of sessions) {
     const last = list[list.length - 1]!;
@@ -506,11 +512,14 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     const [defaultMin, defaultMax] = defaultRepRange(name);
     const repMin = setting.repMin ?? defaultMin;
     const repMax = setting.repMax ?? defaultMax;
-    const step = setting.incrementKg ?? DEFAULT_INCREMENT_KG;
     const weight = workingWeight(last.sets);
+    // a gym machine with a known weight stack: the weight-up is the next level, and the top level is its limit
+    const ladder = machineNames.has(name) ? ladderFor(name) : null;
+    const stackUp = ladder && weight !== null ? levelAbove(ladder, weight) : null;
+    const step = setting.incrementKg ?? (stackUp !== null && weight !== null ? round(stackUp - weight, 2) : DEFAULT_INCREMENT_KG);
     // the heaviest home dumbbells (the second pair) are 40 kg each: above that the load cannot go up, so the reps are stretched like on a machine at its limit
-    const cap = setting.maxWeightKg ?? (/ダンベル/.test(name) ? HOME_DUMBBELL_MAX_KG : undefined);
-    const limitName = setting.maxWeightKg !== undefined ? "マシン" : "ダンベル";
+    const cap = setting.maxWeightKg ?? (ladder ? ladder[ladder.length - 1] : /ダンベル/.test(name) ? HOME_DUMBBELL_MAX_KG : undefined);
+    const limitName = setting.maxWeightKg !== undefined || ladder ? "マシン" : "ダンベル";
     const reps = repsAt(last.sets, weight);
     const fewest = Math.min(...reps);
     const allAtTop = reps.length >= 2 && reps.every((r) => r >= repMax);
@@ -555,7 +564,7 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       reason = `全${reps.length}セットが上限${repMax}回に届きました。重量を上げた直後や、1回だけ届いた場合は、同じ重量で確認します。${confirm}回続けて届いたら、+${step}kgにします。`;
     } else if (allAtTop) {
       action = "increase";
-      next = weight === null ? null : round(weight + step, 2);
+      next = weight === null ? null : setting.incrementKg === undefined && stackUp !== null ? stackUp : round(weight + step, 2);
       target = `${repMin}〜${repMax}回`;
       reason = weight === null ? `全${reps.length}セットが上限${repMax}回に到達。自重なので、負荷（ウェイトやゆっくりした動作）を足します。` : `全${reps.length}セットが上限${repMax}回に到達したため、+${step}kgにします。回数は${repMin}〜${repMax}回に戻る想定です。`;
     } else if (reps.length < 2) {
