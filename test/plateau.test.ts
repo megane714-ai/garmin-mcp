@@ -42,9 +42,9 @@ describe("findPlateaus", () => {
 	});
 
 	it("sets that always stop at the same number go on in the last set, and are never made lighter", () => {
-		expect(find(at([9, 6, 3], [12, 12, 12]))).toMatchObject([{ step: "push" }]);
-		expect(find(at([43, 30, 15, 1], [12, 12, 12]))).toMatchObject([{ step: "push" }]);
-		expect(find([...at([20], [12, 12, 12]), ...at([15], [12, 10, 10]), ...at([8, 1], [12, 12, 12])])).toMatchObject([{ step: "push" }]);
+		expect(find(at([9, 6, 3], [10, 10, 10]))).toMatchObject([{ step: "push" }]);
+		expect(find(at([43, 30, 15, 1], [10, 10, 10]))).toMatchObject([{ step: "push" }]);
+		expect(find([...at([20], [10, 10, 10]), ...at([15], [10, 9, 9]), ...at([8, 1], [10, 10, 10])])).toMatchObject([{ step: "push" }]);
 	});
 
 	it("tells a rest-pause exercise to count straight reps", () => {

@@ -4,7 +4,7 @@ import { adviseExercises, loadExerciseSettings, loadWorkouts, saveExerciseSettin
 import { FakeKV } from "./helpers";
 
 const TODAY = "2026-12-25";
-const CURL = "ダンベルハンマーカール"; // 10 to 15 reps
+const CURL = "ダンベルハンマーカール"; // 8 to 12 reps
 const dates = ["2026-12-14", "2026-12-18", "2026-12-22"];
 
 async function store(reps: number[], kg: number | null = 15, extra: Partial<StoredWorkout> = {}, exercise = CURL) {

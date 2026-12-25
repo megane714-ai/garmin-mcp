@@ -29,14 +29,14 @@ describe("stalled exercise on the app screens", () => {
 		const plan = await screen(stalled, "plan");
 		expect(plan).toContain("次の一手：セット間の休憩を120秒");
 		expect(plan).toContain("次回の重量 <b>15kg</b>");
-		expect(plan).toContain("時計の回数設定：<b>10回以上</b>");
+		expect(plan).toContain("時計の回数設定：<b>8回以上</b>");
 		expect(plan).toContain("合格ラインです");
 	});
 
 	it("keeps the rep target next to the step for sets that always stop at the same number", async () => {
-		const home = await screen(Array.from({ length: 4 }, () => [12, 12, 12]), "home");
-		expect(home).toContain("毎回、全セット12回で止めています");
-		expect(home).toContain("13・13・13回");
+		const home = await screen(Array.from({ length: 4 }, () => [10, 10, 10]), "home");
+		expect(home).toContain("毎回、全セット10回で止めています");
+		expect(home).toContain("11・11・11回");
 	});
 
 	it("shows nothing while the reps go up", async () => {

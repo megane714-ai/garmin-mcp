@@ -84,8 +84,14 @@ export const MACHINE_MAX_REP_TOP = 20;
 /**
  * Target rep range by kind of exercise. Hypertrophy is similar across about 5 to 30 reps when sets end near failure (Schoenfeld 2017, Lopez 2021),
  * so the range is chosen for how safely and how close to failure the exercise can be done: heavy compound lifts lower, single-joint and machine work higher.
+ * The arms are the exception: with straight sets the reps fall quickly from set to set, so dumbbell curls and lying extensions start lower.
  */
 export function defaultRepRange(name: string): [number, number] {
+  if (/リバース.*カール|リストカール/.test(name)) return [12, 20];
+  if (/バイセプス|ハンマー|プリーチャー|ダンベル.*カール/.test(name)) return [8, 12];
+  if (/プルオーバー/.test(name)) return [10, 15];
+  if (/ライイング.*トライセプス/.test(name)) return [8, 12];
+  if (/(ウェイト|加重).*クランチ|ツイスト|サイドベンド|チョップ/.test(name)) return [10, 15];
   if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return [15, 25];
   if (/エクステンション|カール|レイズ|フライ|ペック|アダクション|アブダクション|プッシュダウン|キックバック|フェイスプル/.test(name)) return [10, 15];
   if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return [6, 10];
@@ -105,7 +111,7 @@ export function exerciseProfile(name: string): ExerciseProfile {
     return { kind: "raise", label: "レイズ（三角筋の単関節）", note: "軽い重量でも効く種目です。反動を使わず、1kgずつ上げます。回数の範囲（重量アップの境目）は、種目の設定で、種目ごとに変えられます。" };
   }
   if (/カーフ|腹|クランチ|プランク|アブドミナル|レッグレイズ|シュラッグ/.test(name)) return { kind: "core", label: "腹・ふくらはぎなど（高回数向き）", note: "15〜25回の高回数が向く部位です。可動域とコントロールを優先します。" };
-  if (/エクステンション|カール|フライ|ペック|プッシュダウン|キックバック|フェイスプル|アダクション|アブダクション/.test(name)) return { kind: "isolation", label: "単関節（アイソレーション）", note: "10〜15回の範囲で、フォームを保てる重量で行います。" };
+  if (/エクステンション|カール|フライ|ペック|プッシュダウン|キックバック|フェイスプル|アダクション|アブダクション/.test(name)) return { kind: "isolation", label: "単関節（アイソレーション）", note: "設定した回数の範囲で、フォームを保てる重量で行います。" };
   if (/プレス|スクワット|デッドリフト|ロー|プルダウン|ラット|懸垂|プルアップ|ディップ|ベンチ|ランジ/.test(name)) return { kind: "compound", label: "多関節（コンパウンド）", note: "6〜10回の範囲で、重量を伸ばす中心の種目です。重量アップを優先します。" };
   return { kind: "other", label: "その他", note: "" };
 }
@@ -219,6 +225,26 @@ export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSetting
     if (!next[name] && since) next[name] = { straightSince: since };
   }
   await kv.put(SETTINGS_KEY, JSON.stringify(next));
+}
+
+const RANGES_RESET_KEY = "exercise:ranges-reset";
+
+/**
+ * Puts the rep range of every exercise back to the recommended one, once (asked for by the person when all sets became straight sets). The ranges
+ * saved before are kept under the same key. Everything else (holds, machine limits, answers) stays. Returns how many were changed, or null when done before.
+ */
+export async function resetRepRangesOnce(kv: KvLike): Promise<number | null> {
+  if ((await kv.get(RANGES_RESET_KEY)) !== null) return null;
+  const settings = await loadExerciseSettings(kv);
+  const old: Record<string, { repMin?: number; repMax?: number }> = {};
+  const next: ExerciseSettings = {};
+  for (const [name, { repMin, repMax, ...rest }] of Object.entries(settings)) {
+    if (repMin !== undefined || repMax !== undefined) old[name] = { repMin, repMax };
+    next[name] = rest;
+  }
+  await kv.put(RANGES_RESET_KEY, JSON.stringify(old));
+  if (Object.keys(old).length) await saveExerciseSettings(kv, next);
+  return Object.keys(old).length;
 }
 
 // ---------------------------------------------------------------- Warm-up sets

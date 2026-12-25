@@ -65,6 +65,7 @@ import {
   DEFAULT_REP_MAX,
   DEFAULT_REP_MIN,
   defaultRepRange,
+  resetRepRangesOnce,
   GOAL_LEVELS,
   knownExercises,
   loadExerciseSettings,
@@ -620,6 +621,11 @@ export async function alertIfKeyProblem(env: ReportJobEnv, now: Date, errorText:
 
 /** One cron tick: sync new workouts, then send the daily and the weekly report if they are due. */
 export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobResult> {
+  try {
+    await resetRepRangesOnce(env.OAUTH_KV as unknown as KvLike);
+  } catch {
+    // tried again at the next run
+  }
   let sync: JobResult["sync"];
   try {
     sync = await syncWorkouts(env, now);
