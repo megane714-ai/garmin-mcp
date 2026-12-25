@@ -31,6 +31,8 @@ import { fetchHealthSnapshots, SNAPSHOT_DEFAULT_DAYS } from "./snapshots";
 import { collectTrends, DEFAULT_TREND_METRICS, TREND_MAX_DAYS, TREND_METRICS } from "./trends";
 import { fetchActivityWorkouts } from "./workouts";
 import { registerActivitySetsTool } from "./activity-sets";
+import type { KvLike } from "./body-baseline";
+import { registerBodyCompositionTool } from "./body-tool";
 
 export const SERVER_INFO = { name: "garmin-connect", version: "1.9.0" } as const;
 
@@ -41,13 +43,16 @@ export const SERVER_INSTRUCTIONS =
 	"unless a field name says otherwise. Use get_activities to find activityIds, then get_activity_details for one workout. " +
 	"For questions about longer periods (trends, averages, totals, comparing weeks or months) use get_trends, which " +
 	"summarizes up to a year per call, instead of fetching day-by-day data. For heart rate through a single day, " +
-	"the overnight HRV readings or SpO2 of one night, use get_day_details.";
+	"the overnight HRV readings or SpO2 of one night, use get_day_details. For body weight, body fat and muscle mass " +
+	"(Tanita home scale and high-accuracy measurements), use get_body_composition.";
 
 /** What the tools need from their host: the Garmin client and the user's timezone. */
 export interface ToolContext {
 	garmin(): GarminClient;
 	/** IANA timezone that decides what "today" means. */
 	zone(): Promise<string>;
+	/** The app's own store, where the home scale and the high-accuracy measurements are kept. */
+	kv(): KvLike;
 }
 
 const date = (what: string) =>
@@ -84,6 +89,12 @@ export interface ToolOptions {
 
 export function registerTools(server: McpServer, ctx: ToolContext, options: ToolOptions = {}): void {
   registerActivitySetsTool(server, ctx, run);
+	registerBodyCompositionTool(
+		server,
+		() => ctx.kv(),
+		async (startDate, endDate) => ({ ...(await rangeEndingToday(ctx, startDate, endDate, 90)), today: await today(ctx) }),
+		run,
+	);
 	// ------------------------------------------------------------------ chart app (MCP Apps)
 	server.registerResource(
 		"garmin-charts",

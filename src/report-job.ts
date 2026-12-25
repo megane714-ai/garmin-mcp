@@ -959,7 +959,7 @@ ${PASSWORD_FIELD}
   );
 }
 
-const numberOrNull = (value: FormDataEntryValue | null, min: number, max: number): number | null => {
+const numberOrNull = (value: ReturnType<FormData["get"]>, min: number, max: number): number | null => {
   const text = String(value ?? "").trim();
   if (!text) return null;
   const n = Number(text);

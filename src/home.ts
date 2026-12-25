@@ -34,6 +34,7 @@ import { applyAnswer, pendingQuestions, type Question } from "./questions";
 import { isGymDayToday, isGymWorkout, candidatePlans, gymContext, packForTime, READY_PERCENT } from "./today-plan";
 import { loadHiddenWorkouts, setWorkoutHidden, ackPlanUpdate, describePlanUpdate, groupByPlan, loadPlanAcks, planUpdates, planUpdateValue, visibleUpdates, withAdvice, type AckMode, type PlanAcks, type PlanUpdate } from "./plan-updates";
 import { deloadCheck, describeRecord, detectRecords, restAnalysis, restText as restClock, type DeloadCheck, type PersonalRecord, type RestRow } from "./insights";
+import { describePlateau, findPlateaus, type Plateau } from "./plateau";
 import { baseNeedHours, estimateRecovery, latestCondition, loadCondition, type Condition } from "./recovery";
 import { analyzeRecovery, factorsOf, type PersonalRecovery } from "./recovery-personal";
 import {
@@ -147,6 +148,8 @@ export interface Data {
   balance: BalanceRow[];
   records: PersonalRecord[];
   deload: DeloadCheck;
+  /** Exercises that stopped moving, the longest first, each with one next step. */
+  plateaus: Plateau[];
   rest: RestRow[];
   phase: PhaseState | null;
   assessment: Assessment | null;
@@ -311,6 +314,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     balance: evaluateBalance(split, targets, focus, today),
     records: detectRecords(split, today, 3),
     deload: deloadCheck(split, (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null), today),
+    plateaus: findPlateaus(split, advice, today),
     rest: restAnalysis(split, today),
     phase: await loadPhase(kv),
     assessment: assessBodyGoal(bodyBaseline(body, homeReadings, today), goals.long, today),
@@ -524,7 +528,10 @@ function balanceCard(d: Data): string {
 function insightCards(d: Data): string {
   const rec = d.records.length ? `<div class="card"><span class="chip up">自己ベスト</span> <b>${d.records.length}種目で更新</b>${d.records.map((r) => `<div class="sub" style="margin-top:4px">${escapeHtml(describeRecord(r))}（${shortDate(r.date)}）</div>`).join("")}<div class="sub" style="margin-top:4px">推定1RMは、最も強い1セットから計算した目安です。</div></div>` : "";
   const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
-  return rec + del;
+  // one stalled exercise only (the longest); a lighter week comes first, so nothing is shown next to it. The others are marked on their own rows
+  const p = d.deload.message ? undefined : d.plateaus[0];
+  const plateau = p ? `<div class="card"><span class="chip hold">停滞</span> <b class="ink">${escapeHtml(p.exercise)}</b><div class="sub" style="margin-top:4px">${escapeHtml(describePlateau(p))}</div></div>` : "";
+  return rec + del + plateau;
 }
 
 /** A compact digest of the analysis tab for the home screen. */
@@ -669,6 +676,12 @@ const MINUTE_CHOICES = [30, 45, 60, 90];
 /** The workouts that are not hidden (for the lists and the suggestions). */
 const shownWorkouts = (d: Data): StoredWorkout[] => d.named.filter((w) => !d.hidden.includes(w.name));
 
+/** The next step of a stalled exercise, shown on its row (nothing while a lighter week is suggested). */
+function plateauLine(d: Data, exercise: string): string {
+  const p = d.deload.message ? undefined : d.plateaus.find((x) => x.exercise === exercise);
+  return p ? `<div class="sub warn-t">${escapeHtml(describePlateau(p))}</div>` : "";
+}
+
 /** Last record of each exercise of one workout, today's target, and what was left out last time (for the start of a workout). */
 function recentBody(d: Data, plan: string, sessions: StoredWorkout[]): string {
   const latest = sessions[0];
@@ -680,7 +693,7 @@ function recentBody(d: Data, plan: string, sessions: StoredWorkout[]): string {
       const advice = d.advice.find((x) => x.exercise === e.exercise);
       const hist = exerciseHistory(sessions, e.exercise, 2);
       const target = todayTarget(hist[0], advice, advice?.repRange ?? defaultRepRange(e.exercise));
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${target ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : ""}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${plateauLine(d, e.exercise) || (target ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : "")}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
     })
     .join("");
   const notes = missedBlock(missed);
@@ -890,7 +903,7 @@ function tabAnalysis(d: Data, query: URLSearchParams): string {
     const first = pts[0];
     const last = pts[pts.length - 1];
     const gain = first && last && pts.length > 1 ? `${last.e1 >= first.e1 ? "▲" : "▼"}${Math.round(Math.abs(last.e1 - first.e1) * 10) / 10}kg` : "";
-    exercise = `<div class="chips" style="margin-bottom:8px">${chips}</div><div class="card"><b>${escapeHtml(picked)}</b> <span class="${gain.startsWith("▲") ? "up-t" : "dn-t"}">${gain}</span><div class="sub">推定1RM（最も強い1セットから計算。重量と回数の両方の伸びが分かります）</div>${lineChart(pts.map((p) => ({ label: shortDate(p.date), value: p.e1 })), "kg")}${pts.length ? `<div class="sub">最新：${kgText(last!.e1)}${last!.kg ? `（${kgText(last.kg)}で実施）` : ""}</div>` : ""}</div>`;
+    exercise = `<div class="chips" style="margin-bottom:8px">${chips}</div><div class="card"><b>${escapeHtml(picked)}</b> <span class="${gain.startsWith("▲") ? "up-t" : "dn-t"}">${gain}</span><div class="sub">推定1RM（最も強い1セットから計算。重量と回数の両方の伸びが分かります）</div>${lineChart(pts.map((p) => ({ label: shortDate(p.date), value: p.e1 })), "kg")}${pts.length ? `<div class="sub">最新：${kgText(last!.e1)}${last!.kg ? `（${kgText(last!.kg)}で実施）` : ""}</div>` : ""}</div>`;
   }
   return `${tabs}
 <h2>部位のバランス</h2><h3>強さの水準（体重比）</h3>${levelCard(d)}<h3>伸びと量</h3>${balanceCard(d)}<h3>押す・引くの釣り合い</h3>${pushPullCard(d)}
@@ -940,12 +953,12 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const advice = d.advice.find((x) => x.exercise === e.exercise);
       const now = workingKg(e.sets);
       const hold = d.holds.some((h) => h.exercise === e.exercise);
-      const target = update ? update.newKg : advice?.action === "increase" && advice.nextWeightKg !== null ? advice.nextWeightKg : now;
+      const target = update ? update.newKg : advice?.action === "increase" && advice.nextWeightKg !== null ? advice.nextWeightKg : (!d.deload.message && d.plateaus.find((p) => p.exercise === e.exercise)?.nextWeightKg) || now;
       const changed = target !== null && now !== null && target !== now;
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `次回の重量 <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "ワークアウトを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map((q) => questionBlock(q)).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `次回の重量 <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${plateauLine(d, e.exercise)}${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "ワークアウトを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map((q) => questionBlock(q)).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;

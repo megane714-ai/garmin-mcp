@@ -37,7 +37,7 @@ export class GarminMCP extends McpAgent<Env, Record<string, never>, AuthProps> {
 	async init(): Promise<void> {
 		registerTools(
 			this.server,
-			{ garmin: () => this.garmin(), zone: () => this.zone() },
+			{ garmin: () => this.garmin(), zone: () => this.zone(), kv: () => this.env.OAUTH_KV },
 			{ cycleTracking: cycleTrackingEnabled(this.env.CYCLE_TRACKING) },
 		);
 	}

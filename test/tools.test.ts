@@ -11,7 +11,7 @@ import { GarminApiError } from "../src/garmin";
 import { CHART_APP_HTML, CHART_UI_URI, MCP_APP_MIME_TYPE } from "../src/chart-app";
 import { CHART_META_KEY } from "../src/charts";
 import { registerTools, SERVER_INFO, SERVER_INSTRUCTIONS, type ToolOptions } from "../src/tools";
-import { fakeGarmin, spanDays } from "./helpers";
+import { FakeKV, fakeGarmin, spanDays } from "./helpers";
 
 const ALL_TOOLS = [
 	"get_activities",
@@ -27,14 +27,17 @@ const ALL_TOOLS = [
 	"get_fitness_profile",
 	"get_nutrition",
 	"get_health_snapshots",
+	"get_activity_sets",
+	"get_body_composition",
 ];
 
 type Handler = (path: string, query: Record<string, unknown>) => unknown;
 
 async function connect(handler: Handler = () => [], zone = "UTC", options: ToolOptions = {}) {
 	const garmin = fakeGarmin(handler);
+	const kv = new FakeKV();
 	const server = new McpServer(SERVER_INFO, { instructions: SERVER_INSTRUCTIONS });
-	registerTools(server, { garmin: () => garmin.client, zone: async () => zone }, options);
+	registerTools(server, { garmin: () => garmin.client, zone: async () => zone, kv: () => kv.asKV() }, options);
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	await server.connect(serverTransport);
 	const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -49,7 +52,7 @@ async function connect(handler: Handler = () => [], zone = "UTC", options: ToolO
 		const text = result.content[0]?.text ?? "";
 		return { isError: result.isError === true, text, json: () => JSON.parse(text) as Record<string, any> };
 	};
-	return { garmin, client, call };
+	return { garmin, kv, client, call };
 }
 
 /** Freezes only the clock (timers keep working), so "today" is predictable. */
@@ -59,7 +62,7 @@ function freezeDate(iso: string) {
 afterEach(() => vi.useRealTimers());
 
 describe("server", () => {
-	it("lists exactly the thirteen tools, all read-only, with input schemas and descriptions", async () => {
+	it("lists exactly the fifteen tools, all read-only, with input schemas and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(tools.map((t) => t.name).sort()).toEqual([...ALL_TOOLS].sort());
@@ -487,7 +490,7 @@ describe("get_menstrual_cycle (opt-in)", () => {
 		const on = await connect(() => ({}), "UTC", { cycleTracking: true });
 		const names = (await on.client.listTools()).tools.map((x) => x.name);
 		expect(names).toContain("get_menstrual_cycle");
-		expect(names).toHaveLength(14);
+		expect(names).toHaveLength(16);
 	});
 
 	it("today in the user's zone, with today as Garmin's reference date", async () => {
@@ -573,5 +576,34 @@ describe("get_health_snapshots", () => {
 			const [from, until] = c.path.split("/").slice(-2);
 			expect(spanDays(from!, until!)).toBeLessThanOrEqual(28);
 		}
+	});
+});
+
+describe("get_body_composition", () => {
+	const sheet = { date: "2026-10-01", device: "x", weightKg: 70, bodyFatPercent: 18, leanMassKg: 57.4, fatMassKg: 12.6, muscleMassKg: 54 };
+
+	it("returns the home readings of the range, every sheet, and the adjusted current value, without calling Garmin", async () => {
+		freezeDate("2026-11-10T12:00:00Z");
+		const { call, kv, garmin } = await connect();
+		await kv.put("bodycomp:records", JSON.stringify([sheet]));
+		await kv.put(
+			"body:home",
+			JSON.stringify([
+				{ date: "2026-07-01", weightKg: 72, bodyFatPercent: 23 },
+				{ date: "2026-10-01", weightKg: 70, bodyFatPercent: 22 },
+				{ date: "2026-11-09", weightKg: 69.5, bodyFatPercent: 21.5 },
+			]),
+		);
+		const r = (await call("get_body_composition")).json();
+		expect(r.homeScale).toMatchObject({ startDate: "2026-08-13", endDate: "2026-11-10", days: 2, latestDate: "2026-11-09", changeKg: -0.5 });
+		expect(r.highAccuracy).toHaveLength(1);
+		expect(r.current).toMatchObject({ source: "adjusted", offsetPoints: -4, bodyFatPercent: 17.5, muscleMassKg: 54, hqDate: "2026-10-01" });
+		expect(garmin.calls).toEqual([]);
+	});
+
+	it("says so when nothing is stored, and rejects bad dates", async () => {
+		const { call } = await connect();
+		expect((await call("get_body_composition")).json().message).toContain("No body composition");
+		expect((await call("get_body_composition", { startDate: "yesterday" })).isError).toBe(true);
 	});
 });

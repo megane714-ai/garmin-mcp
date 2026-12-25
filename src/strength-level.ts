@@ -49,7 +49,7 @@ export function levelScore(ratio: number, ratios: Standard["ratios"]): number {
   if (ratio <= 0) return 0;
   if (ratio < ratios[0]) return Math.round((ratio / ratios[0]) * 100) / 100;
   for (let i = 0; i < 4; i++) {
-    if (ratio <= ratios[i + 1]) return Math.round((i + 1 + (ratio - ratios[i]) / (ratios[i + 1] - ratios[i])) * 100) / 100;
+    if (ratio <= ratios[i + 1]!) return Math.round((i + 1 + (ratio - ratios[i]!) / (ratios[i + 1]! - ratios[i]!)) * 100) / 100;
   }
   return 5;
 }

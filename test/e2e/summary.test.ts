@@ -46,9 +46,9 @@ beforeEach(() => {
 });
 
 describe("morning summary (cron)", () => {
-	it("before the start hour, nothing is fetched or sent", async () => {
+	it("before the start hour, the summary fetches and sends nothing (the workout sync lists activities on its own schedule)", async () => {
 		await tick("2026-11-10T07:45:00Z");
-		expect(garminPaths).toEqual([]);
+		expect(garminPaths.filter((p) => p !== "/activitylist-service/activities/search/activities")).toEqual([]);
 		expect(messages).toEqual([]);
 	});
 
@@ -58,11 +58,11 @@ describe("morning summary (cron)", () => {
 		expect(messages[0]!.url).toBe(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`);
 		expect(messages[0]!.body).toMatchObject({ chat_id: "424242", parse_mode: "HTML" });
 		const text = String(messages[0]!.body.text);
-		expect(text).toContain("<b>Good morning! Tuesday, 10 November</b>");
-		expect(text).toContain("😴 <b>Sleep</b>: 7 h 30 min, score 84 (good)");
-		expect(text).toContain("💓 <b>HRV</b>: 51 ms, balanced");
-		expect(text).toContain("❤️ <b>Resting heart rate</b>: 52 bpm");
-		expect(text).toContain("👟 10,234 steps");
+		expect(text).toContain("<b>おはようございます。11月10日（火）</b>");
+		expect(text).toContain("😴 <b>睡眠</b>：7時間30分、スコア 84（良い）");
+		expect(text).toContain("💓 <b>HRV</b>：51 ms、バランス良好");
+		expect(text).toContain("❤️ <b>安静時心拍</b>：52 bpm");
+		expect(text).toContain("👟 10,234歩");
 
 		garminPaths = [];
 		await tick("2026-11-10T08:30:00Z");

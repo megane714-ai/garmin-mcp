@@ -105,7 +105,7 @@ const MESSAGE_EXERCISE_TITLE = 264;
 /** Reads the messages we need (sets and exercise titles) from a FIT file. */
 export function readFitMessages(fit: Uint8Array): { sets: FitMessage[]; titles: FitMessage[] } {
   const view = new DataView(fit.buffer, fit.byteOffset, fit.byteLength);
-  const headerSize = fit[0];
+  const headerSize = fit[0]!;
   const end = Math.min(fit.length, headerSize + view.getUint32(4, true));
   const defs = new Map<number, MessageDef>();
   const sets: FitMessage[] = [];
@@ -113,7 +113,7 @@ export function readFitMessages(fit: Uint8Array): { sets: FitMessage[]; titles: 
   let pos = headerSize;
 
   while (pos < end) {
-    const header = fit[pos++];
+    const header = fit[pos++]!;
     let localType: number;
     if (header & 0x80) {
       localType = (header >> 5) & 0x03; // compressed timestamp header: a data message
@@ -125,19 +125,19 @@ export function readFitMessages(fit: Uint8Array): { sets: FitMessage[]; titles: 
         const littleEndian = fit[pos++] === 0;
         const global = view.getUint16(pos, littleEndian);
         pos += 2;
-        const fieldCount = fit[pos++];
+        const fieldCount = fit[pos++]!;
         const fields: FieldDef[] = [];
         let size = 0;
         for (let i = 0; i < fieldCount; i++) {
-          fields.push({ num: fit[pos], size: fit[pos + 1], baseType: fit[pos + 2] & 0x1f });
-          size += fit[pos + 1];
+          fields.push({ num: fit[pos]!, size: fit[pos + 1]!, baseType: fit[pos + 2]! & 0x1f });
+          size += fit[pos + 1]!;
           pos += 3;
         }
         let devBytes = 0;
         if (header & 0x20) {
-          const devCount = fit[pos++];
+          const devCount = fit[pos++]!;
           for (let i = 0; i < devCount; i++) {
-            devBytes += fit[pos + 1];
+            devBytes += fit[pos + 1]!;
             pos += 3;
           }
         }
@@ -177,7 +177,7 @@ function readMessage(view: DataView, fit: Uint8Array, start: number, def: Messag
           const value = type.read(view, pos + i * type.size, def.littleEndian);
           values.push(value === type.invalid || Number.isNaN(value) ? null : value);
         }
-        message[field.num] = count === 1 ? values[0] : values;
+        message[field.num] = count === 1 ? values[0]! : values;
       }
     }
     pos += field.size;

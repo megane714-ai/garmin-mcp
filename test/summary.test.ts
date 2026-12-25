@@ -122,35 +122,35 @@ describe("formatMorningMessage", () => {
 	it("last night against the 7-day averages, then yesterday", () => {
 		expect(formatMorningMessage(morning, 2)).toBe(
 			[
-				"<b>Good morning! Tuesday, 24 November</b>",
+				"<b>おはようございます。11月24日（火）</b>",
 				"",
-				"😴 <b>Sleep</b>: 7 h 12 min, score 82 (good)",
-				"      7-day average: 6 h 50 min, score 76",
-				"💓 <b>HRV</b>: 48 ms, balanced · 7-day average 46 ms",
-				"🔋 <b>Body Battery</b>: 78 on waking, +52 during sleep",
-				"❤️ <b>Resting heart rate</b>: 54 bpm · 7-day average 56 bpm",
+				"😴 <b>睡眠</b>：7時間12分、スコア 82（良い）",
+				"      7日間の平均：6時間50分、スコア 76",
+				"💓 <b>HRV</b>：48 ms、バランス良好 ・ 7日間の平均 46 ms",
+				"🔋 <b>Body Battery</b>：起床時 78（睡眠中に +52）",
+				"❤️ <b>安静時心拍</b>：54 bpm ・ 7日間の平均 56 bpm",
 				"",
-				"<b>Yesterday</b>",
-				"👟 9,812 steps (goal 8,000)",
-				"🏃 Morning &lt;Run&gt;: 8.2 km, 42:10",
-				"🏋️ Strength: 35:00",
+				"<b>昨日</b>",
+				"👟 9,812歩（目標 8,000歩）",
+				"🏃 Morning &lt;Run&gt;：8.2 km、42:10",
+				"🏋️ Strength：35:00",
 			].join("\n"),
 		);
 	});
 
 	it("says when sleep hasn't synced, and lists the parts it couldn't read", () => {
 		const text = formatMorningMessage({ date: "2026-11-24", errors: ["hrv", "activities"] }, 2);
-		expect(text).toContain("Sleep</b>: not synced yet");
-		expect(text).toContain("<i>Couldn't read: HRV, activities.</i>");
-		expect(text).not.toContain("Yesterday");
-		expect(formatMorningMessage({ date: "2026-11-24", errors: ["sleep"] }, 2)).toContain("Sleep</b>: couldn't read it.");
+		expect(text).toContain("睡眠</b>：まだ同期されていません");
+		expect(text).toContain("<i>読み取れなかった項目：HRV、アクティビティ。</i>");
+		expect(text).not.toContain("昨日");
+		expect(formatMorningMessage({ date: "2026-11-24", errors: ["sleep"] }, 2)).toContain("睡眠</b>：読み取れませんでした。");
 	});
 
 	it("when nothing could be read, explains the likely fix", () => {
 		const text = formatMorningMessage({ date: "2026-11-24", errors: [], garminError: "Garmin rejected the API key <401>" }, 2);
-		expect(text).toContain("⚠️ Couldn't read your Garmin data: Garmin rejected the API key &lt;401&gt;");
-		expect(text).toContain("npm run setup -- --update-key");
-		expect(text).not.toContain("Sleep");
+		expect(text).toContain("⚠️ Garminのデータを読み取れませんでした：Garmin rejected the API key &lt;401&gt;");
+		expect(text).toContain("GARMIN_PERSONAL_API_KEY");
+		expect(text).not.toContain("睡眠");
 	});
 
 	it("Mondays add last week against the week before", () => {
@@ -175,15 +175,15 @@ describe("formatMorningMessage", () => {
 			],
 		};
 		const text = formatMorningMessage({ ...morning, date: "2026-11-23", lastWeek }, 1);
-		expect(text).toContain("<b>Good morning! Monday, 23 November</b>");
+		expect(text).toContain("<b>おはようございます。11月23日（月）</b>");
 		expect(text).toContain(
 			[
-				"<b>Last week</b> (16–22 November), compared with the week before",
-				"🏃 5 activities: 32.4 km, 4.2 h (before: 4, 25 km, 3.1 h)",
-				"😴 Sleep: 7 h 05 min on average (before: 6 h 40 min)",
-				"❤️ Resting heart rate: 54 bpm (before: 56)",
-				"💓 HRV: 47 ms (before: 45)",
-				"👟 Steps: 61,234 (before: 55,100)",
+				"<b>先週</b>（11月16日〜22日）：その前の週との比較",
+				"🏃 運動 5回：32.4 km、4.2時間（その前の週：4回、25 km, 3.1時間）",
+				"😴 睡眠：平均7時間05分（その前の週：6時間40分）",
+				"❤️ 安静時心拍：54 bpm（その前の週：56）",
+				"💓 HRV：47 ms（その前の週：45）",
+				"👟 歩数：61,234（その前の週：55,100）",
 			].join("\n"),
 		);
 		const quiet = formatMorningMessage(
@@ -193,13 +193,13 @@ describe("formatMorningMessage", () => {
 			},
 			1,
 		);
-		expect(quiet).toContain("(2–8 November)");
-		expect(quiet).toContain("🏃 No activities (before: 2)");
+		expect(quiet).toContain("（11月2日〜8日）");
+		expect(quiet).toContain("🏃 運動なし（その前の週：2回）");
 	});
 
 	it("a week across two months names both", () => {
 		const text = formatMorningMessage({ ...morning, lastWeek: { periods: [{ from: "2026-10-19", to: "2026-10-25" }, { from: "2026-10-26", to: "2026-11-01" }] } }, 1);
-		expect(text).toContain("(26 October – 1 November)");
+		expect(text).toContain("（10月26日〜11月1日）");
 	});
 });
 
@@ -271,7 +271,7 @@ describe("runDailySummary", () => {
 		const tg = telegramFetch();
 		const result = await runDailySummary(env, at("2026-11-24T11:00:00"), { garmin: garminFor("2026-11-24", { sleep: false }).client, fetch: tg.fetch });
 		expect(result.outcome).toBe("sent");
-		expect(tg.sent[0]!.body.text).toContain("Sleep</b>: not synced yet");
+		expect(tg.sent[0]!.body.text).toContain("睡眠</b>：まだ同期されていません");
 	});
 
 	it("follows DAILY_SUMMARY_HOUR", async () => {
@@ -290,7 +290,7 @@ describe("runDailySummary", () => {
 		await runDailySummary(env, at("2026-11-23T08:00:00"), { garmin: g.client, fetch: tg.fetch });
 		const v2 = g.calls.find((c) => c.path === "/usersummary-service/v2/dailysummaries");
 		expect(v2?.query).toEqual({ startDate: "2026-11-09", endDate: "2026-11-22" });
-		expect(tg.sent[0]!.body.text).toContain("<b>Last week</b> (16–22 November)");
+		expect(tg.sent[0]!.body.text).toContain("<b>先週</b>（11月16日〜22日）");
 	});
 
 	it("a part that fails is named in the message; the rest still arrives", async () => {
@@ -301,8 +301,8 @@ describe("runDailySummary", () => {
 			fetch: tg.fetch,
 		});
 		expect(result).toEqual({ outcome: "sent", telegramStatus: 200, partialErrors: ["hrv"] });
-		expect(tg.sent[0]!.body.text).toContain("Couldn't read: HRV.");
-		expect(tg.sent[0]!.body.text).toContain("Sleep</b>: 7 h 12 min");
+		expect(tg.sent[0]!.body.text).toContain("読み取れなかった項目：HRV");
+		expect(tg.sent[0]!.body.text).toContain("睡眠</b>：7時間12分");
 	});
 
 	it("when Garmin can't be reached at all, the last-hour message says so", async () => {
@@ -312,7 +312,7 @@ describe("runDailySummary", () => {
 		expect((await runDailySummary(env, at("2026-11-24T09:00:00"), { garmin: g.client, fetch: tg.fetch })).outcome).toBe("waiting_for_sleep");
 		const result = await runDailySummary(env, at("2026-11-24T11:15:00"), { garmin: g.client, fetch: tg.fetch });
 		expect(result).toMatchObject({ outcome: "sent", garminUnavailable: true });
-		expect(tg.sent[0]!.body.text).toContain("Couldn't read your Garmin data");
+		expect(tg.sent[0]!.body.text).toContain("Garminのデータを読み取れませんでした");
 	});
 
 	it("a rejected Telegram request isn't retried that day; a server error is", async () => {

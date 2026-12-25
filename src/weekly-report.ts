@@ -449,6 +449,8 @@ export interface ExerciseAdvice {
   nextWeightKg: number | null;
   target: string;
   reason: string;
+  /** The load is at the end of the machine's stack (or the heaviest dumbbells): it cannot go up. */
+  atLimit?: boolean;
 }
 
 /** "12kg x 12/12/10, 15kg x 12/12" - sets with the same weight are grouped in the order done. */
@@ -462,7 +464,7 @@ export function describeSets(sets: SetEntry[]): string {
   return parts.map((p) => `${p.weight === null || p.weight === 0 ? "自重" : `${p.weight}kg`}×${p.reps.join("/")}`).join(", ");
 }
 
-function workingWeight(sets: SetEntry[]): number | null {
+export function workingWeight(sets: SetEntry[]): number | null {
   const counts = new Map<number, number>();
   for (const s of sets) {
     const w = s.weightKg ?? 0;
@@ -479,7 +481,7 @@ function workingWeight(sets: SetEntry[]): number | null {
   return best === null || best === 0 ? null : best;
 }
 
-function repsAt(sets: SetEntry[], weight: number | null): number[] {
+export function repsAt(sets: SetEntry[], weight: number | null): number[] {
   return sets.filter((s) => (s.weightKg ?? 0) === (weight ?? 0)).map((s) => s.reps ?? 0);
 }
 
@@ -603,6 +605,7 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       nextWeightKg: next,
       target,
       reason,
+      ...(weight !== null && cap !== undefined && weight >= cap ? { atLimit: true } : {}),
     });
   }
   return result.sort((a, b) => a.group.localeCompare(b.group, "ja") || a.exercise.localeCompare(b.exercise, "ja"));
