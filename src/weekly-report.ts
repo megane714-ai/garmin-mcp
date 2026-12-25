@@ -51,8 +51,8 @@ export interface ExerciseSetting {
   incrementKg?: number;
   /** Heaviest weight of a machine (the end of its weight stack). At this weight no weight-up is advised. */
   maxWeightKg?: number;
-  /** The person was already asked about rest-pause for this exercise (asked once, in Telegram). */
-  rpAsked?: boolean;
+  /** The person agreed to go heavier from this weight: not asked again until the weight is higher. */
+  raiseOkKg?: number;
   /** The person said the machine can still go heavier at this weight: not asked again until the weight is higher. */
   maxCheckedKg?: number;
   /** Straight sets, but the weight stays until this date (the person is still learning the movement). "YYYY-MM-DD". */

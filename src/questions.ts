@@ -1,5 +1,6 @@
 /**
- * Questions about exercises (rest-pause, machine limit, end of a weight hold) and their answers.
+ * Questions about exercises (warm-up sets, machine limit, raise or hold the weight) and their answers.
+ * Every set is a straight set now, so rest-pause is no longer asked about (it can still be set by hand on the settings page).
  * Shared by the Telegram bot and the app screen, so a question can be answered in either place.
  */
 
@@ -45,18 +46,22 @@ export async function exerciseState(kv: KvLike, today: string): Promise<Exercise
   return { advice: adviseExercises(workouts, settings, today).filter((a) => a.lastDate >= shiftDate(today, -21)), settings, machineLike, warmups };
 }
 
-export type QuestionKind = "wu" | "rp" | "mx" | "hd";
+export type QuestionKind = "wu" | "mx" | "hd";
 
-/** Which question (if any) the exercise needs now: rest-pause first; then, for a machine that is about to get a weight-up, whether it can go heavier. */
+/**
+ * Which question (if any) the exercise needs now. When a weight-up is due: whether the machine can go heavier, and whether to raise the weight or
+ * to hold it a while (to steady the form). Raising is confirmed once per weight; after a hold it is asked again.
+ */
 export function questionFor(a: ExerciseAdvice, state: ExerciseState, today: string): QuestionKind | null {
   const setting = state.settings[a.exercise] ?? {};
-  // rest-pause is asked about for every recent exercise (the personal recovery analysis needs the answer), the other questions only for the last week
-  if (a.lastDate < shiftDate(today, -7)) return !setting.rpAsked && setting.style === undefined ? "rp" : null;
+  if (a.lastDate < shiftDate(today, -7)) return null;
   if (state.warmups.has(a.exercise) && !setting.wuAsked && setting.warmupSets === undefined) return "wu";
-  if (setting.holdUntil && setting.holdUntil < today && a.action === "increase") return "hd"; // the hold period is over and the weight-up is due
-  if (!setting.rpAsked && setting.style === undefined) return "rp";
-  if (a.action === "increase" && state.machineLike.has(a.exercise) && a.currentWeightKg !== null && setting.maxWeightKg === undefined && ladderFor(a.exercise, a.currentWeightKg) === null && (setting.maxCheckedKg ?? 0) < a.currentWeightKg) return "mx";
-  return null;
+  if (a.action !== "increase" || a.currentWeightKg === null) return null;
+  if (setting.holdUntil && setting.holdUntil < today) return "hd"; // the hold period is over
+  const confirmed = Math.max(setting.raiseOkKg ?? 0, setting.maxCheckedKg ?? 0) >= a.currentWeightKg;
+  if (confirmed) return null;
+  if (state.machineLike.has(a.exercise) && setting.maxWeightKg === undefined && ladderFor(a.exercise, a.currentWeightKg) === null) return "mx";
+  return "hd";
 }
 
 export interface Question {
@@ -73,15 +78,9 @@ export function describeQuestion(a: ExerciseAdvice, kind: QuestionKind, state?: 
     return { exercise: a.exercise, kind, text: `「${a.exercise}」の最初の${w?.count ?? 2}セット（${list}）は、ウォームアップですか？\nウォームアップは、重量アップの提案やセット数の集計から、除きます（毎回の本数は、自動で見分けます）。`, options: [{ label: "はい、ウォームアップ", value: "1" }, { label: "いいえ、全部本番セット", value: "0" }] };
   }
   if (kind === "hd") {
-    return { exercise: a.exercise, kind, text: `「${a.exercise}」の、重量の据え置き期間が終わりました（${a.currentWeightKg}kg、全セット${a.repRange[1]}回）。\n重量を上げてよいですか？`, options: [{ label: "上げる", value: "0" }, { label: "もう4週間据え置く", value: "1" }] };
-  }
-  if (kind === "rp") {
-    return {
-      exercise: a.exercise,
-      kind,
-      text: `「${a.exercise}」（${a.lastDate.slice(5).replace("-", "/")}：${a.lastSets}）\nレストポーズ（短い小休止を挟んで、続けて回数を重ねること）を使いましたか？\n使う種目は、重量アップを提案しません。`,
-      options: [{ label: "使った", value: "1" }, { label: "使っていない", value: "0" }, { label: "ストレートだが、重量は据え置く", value: "2" }],
-    };
+    const until = state?.settings[a.exercise]?.holdUntil;
+    const lead = until ? "重量の据え置き期間が終わりました" : "重量アップの条件に届きました";
+    return { exercise: a.exercise, kind, text: `「${a.exercise}」は、${lead}（${a.lastSets}）。\n${a.nextWeightKg}kgに上げますか？　フォームを安定させたいときは、据え置きを選べます。`, options: [{ label: "上げる", value: "0" }, { label: until ? "もう4週間据え置く" : "4週間据え置く", value: "1" }] };
   }
   return { exercise: a.exercise, kind, text: `「${a.exercise}」は、${a.currentWeightKg}kgで全セットが上限の${a.repRange[1]}回に届きました。\nこのまま重量アップを提案する前に確認します。マシンの重量は、まだ上げられますか？`, options: [{ label: "まだ上げられる", value: "0" }, { label: `上限です（${a.currentWeightKg}kg）`, value: "1" }] };
 }
@@ -109,29 +108,20 @@ export async function applyAnswer(kv: KvLike, today: string, exercise: string, k
     if (value === "0") current.warmupSets = 0;
     else delete current.warmupSets;
     done = value === "0" ? `✅「${name}」は、全セットを本番セットとして扱います。` : `✅「${name}」は、最初の軽いセットをウォームアップとして除きます。`;
-  } else if (kind === "rp") {
-    current.rpAsked = true;
-    delete current.style;
-    if (value === "1") current.style = "restpause";
-    if (value === "2") current.holdUntil = shiftDate(today, HOLD_DAYS);
-    done =
-      value === "1"
-        ? `✅「${name}」は、レストポーズ使用として記録しました。重量アップは提案しません。`
-        : value === "2"
-          ? `✅「${name}」は、ストレートセットのまま、${current.holdUntil}まで重量を据え置きます。期限が来たら、もう一度聞きます。`
-          : `✅「${name}」は、ストレートセットとして記録しました。`;
   } else if (kind === "hd") {
     if (value === "1") {
       current.holdUntil = shiftDate(today, HOLD_DAYS);
-      done = `✅「${name}」は、${current.holdUntil}まで、重量を据え置きます。`;
+      delete current.raiseOkKg;
+      done = `✅「${name}」は、${current.holdUntil}まで、重量を据え置きます。期限が来たら、もう一度聞きます。`;
     } else {
       delete current.holdUntil;
-      done = `✅「${name}」の据え置きを解除しました。条件を満たせば、重量アップを提案します。`;
+      const weight = advice?.currentWeightKg ?? null;
+      if (weight !== null) current.raiseOkKg = weight;
+      done = `✅「${name}」は、重量を上げます。時計のワークアウトの重量も、変えてください。`;
     }
   } else if (kind === "sw") {
     // switch a rest-pause exercise (set earlier) to "straight sets, weight held"
     delete current.style;
-    current.rpAsked = true;
     current.holdUntil = shiftDate(today, HOLD_DAYS);
     done = `✅「${name}」を、ストレートセットで、${current.holdUntil}まで重量を据え置く設定に切り替えました。`;
   } else if (kind === "mx") {

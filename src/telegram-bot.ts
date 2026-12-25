@@ -120,7 +120,7 @@ export async function registerWebhook(env: BotEnv, kv: KvLike, origin: string, c
       { command: "plan", description: "来週の予定を変える" },
       { command: "goals", description: "目標を見る・今週の目標を作る" },
       { command: "body", description: "体組成の評価を見る" },
-      { command: "ask", description: "種目の確認（レストポーズ・上限重量）" },
+      { command: "ask", description: "種目の確認（重量アップ・据え置き・上限重量）" },
       { command: "links", description: "設定ページのリンク" },
       { command: "undo", description: "直前のジム記録を取り消す" },
     ],
@@ -167,7 +167,7 @@ const MENU_TEXT = `健康管理ボットです。ボタンか、次の言葉を�
 ・予定：来週の予定を変える
 ・目標：いまの目標を見る／今週の短期目標を作る
 ・体組成：体組成計の用紙の写真を送ると、数値を読み取って評価します（「ファイルとして」送ると、より正確です）。「体組成」と送ると、前回の評価を見られます
-・種目：レストポーズの有無や、マシンの重量の上限を確認する（レポートのあとに、自動でも聞きます）
+・種目：重量を上げるか据え置くか、マシンの重量の上限などを確認する（レポートのあとに、自動でも聞きます）
 ・設定：設定ページのリンク
 ・取消：直前のジム記録を取り消す`;
 
@@ -428,7 +428,7 @@ async function makeShortGoal(ctx: Ctx): Promise<void> {
   await send(ctx, `✅ 短期目標を設定しました。\n${goal.title}\n${goal.startDate}〜${goal.endDate}\n${goal.details ?? ""}`);
 }
 
-// ---------------------------------------------------------------- Questions about exercises (rest-pause, machine limit)
+// ---------------------------------------------------------------- Questions about exercises (warm-ups, raise or hold, machine limit)
 
 const ASK_KEY = "tg:ask";
 const MAX_QUESTIONS_PER_RUN = 3;
@@ -468,25 +468,8 @@ async function askAbout(ctx: Ctx, only?: string, force = false): Promise<number>
     await ctx.kv.put(askedKey, today, { expirationTtl: 10 * 86400 });
     await rememberNames(ctx.kv, [a.exercise]);
     const code = nameCode(a.exercise);
-    if (q === "wu") {
-      const question = describeQuestion(a, "wu", state);
-      await send(ctx, question.text, { inline_keyboard: [question.options.map((o) => ({ text: o.label, callback_data: `ex:wu:${code}:${o.value}` }))] });
-    } else if (q === "hd") {
-      await send(ctx, `「${a.exercise}」の、重量の据え置き期間が終わりました（${a.currentWeightKg}kg、全セット${a.repRange[1]}回）。\n重量を上げてよいですか？`, {
-        inline_keyboard: [[{ text: "上げる", callback_data: `ex:hd:${code}:0` }, { text: "もう4週間据え置く", callback_data: `ex:hd:${code}:1` }]],
-      });
-    } else if (q === "rp") {
-      await send(ctx, `「${a.exercise}」（${a.lastDate.slice(5).replace("-", "/")}：${a.lastSets}）\nレストポーズ（短い小休止を挟んで、続けて回数を重ねること）を使いましたか？\n使う種目は、重量アップを提案しません。`, {
-        inline_keyboard: [
-          [{ text: "使った", callback_data: `ex:rp:${code}:1` }, { text: "使っていない", callback_data: `ex:rp:${code}:0` }],
-          [{ text: "ストレートだが、重量は据え置く", callback_data: `ex:rp:${code}:2` }],
-        ],
-      });
-    } else {
-      await send(ctx, `「${a.exercise}」は、${a.currentWeightKg}kgで全セットが上限の${a.repRange[1]}回に届きました。\nこのまま重量アップを提案する前に確認します。マシンの重量は、まだ上げられますか？`, {
-        inline_keyboard: [[{ text: "まだ上げられる", callback_data: `ex:mx:${code}:0` }, { text: `上限です（${a.currentWeightKg}kg）`, callback_data: `ex:mx:${code}:1` }]],
-      });
-    }
+    const question = describeQuestion(a, q, state);
+    await send(ctx, question.text, { inline_keyboard: [question.options.map((o) => ({ text: o.label, callback_data: `ex:${q}:${code}:${o.value}` }))] });
     asked += 1;
   }
   return asked;
@@ -622,7 +605,7 @@ async function handleExerciseAnswer(ctx: Ctx, query: Json, part: string[], answe
   if (done === null) return void (await answer("重量が見つかりませんでした"));
   await answer("記録しました");
   await editDone(ctx, query, done);
-  if (part[1] === "rp" || part[1] === "wu") await askAbout(ctx, name, true); // the next question for the same exercise, if any
+  if (part[1] === "wu") await askAbout(ctx, name, true); // the next question for the same exercise, if any
 }
 
 // ---------------------------------------------------------------- Body composition sheet (photo)

@@ -1233,7 +1233,7 @@ async function adminRoutes(request: Request, env: ReportJobEnv, kvBinding: KvLik
       const machineMax = Number(form.get(`mw_${i}`));
       const old = before[name] ?? {};
       const setting: ExerciseSettings[string] = {};
-      if (old.rpAsked) setting.rpAsked = true; // answers given in Telegram are kept
+      if (old.raiseOkKg !== undefined) setting.raiseOkKg = old.raiseOkKg; // answers given to the questions are kept
       if (old.maxCheckedKg !== undefined) setting.maxCheckedKg = old.maxCheckedKg;
       if (old.wuAsked) setting.wuAsked = true;
       if (old.warmupSets !== undefined) setting.warmupSets = old.warmupSets;

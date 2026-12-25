@@ -247,7 +247,6 @@ export async function decideProposal(kv: KvLike, id: string, approve: boolean, t
     } else if (p.kind === "machine_max") current.maxWeightKg = p.kg;
     else if (p.kind === "style") {
       current.style = p.style;
-      current.rpAsked = true;
     }
     await saveExerciseSettings(kv, { ...settings, [p.exercise!]: current });
   }

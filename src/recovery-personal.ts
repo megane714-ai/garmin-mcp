@@ -37,8 +37,6 @@ export interface PersonalRecovery {
   light: boolean;
   /** Sessions looked at for that. */
   sessions: number;
-  /** Exercises of this group left out because rest-pause use was not confirmed yet. */
-  unconfirmed: string[];
 }
 
 const MIN_EACH = 5;
@@ -58,8 +56,7 @@ interface Session {
   hard: boolean;
 }
 
-function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: GroupOverrides, settings?: ExerciseSettings): { sessions: Session[]; unconfirmed: string[] } {
-  const unconfirmed = new Set<string>();
+function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: GroupOverrides, settings?: ExerciseSettings): Session[] {
   const byDate = new Map<string, Session>();
   const effort = new Map<string, { hard: number; all: number }>();
   const best = new Map<string, number>();
@@ -69,11 +66,8 @@ function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: Gr
       const sets = e.sets.filter((s) => typeof s.reps === "number" && s.reps > 0).length;
       if (!sets) continue;
       const cfg = settings?.[e.exercise];
-      if (settings && cfg?.style === undefined && !cfg?.rpAsked) {
-        unconfirmed.add(e.exercise);
-        continue;
-      }
-      const restPause = cfg?.style === "restpause";
+      // before the day of the change to straight sets, the later sets still hold reps added after a pause
+      const restPause = cfg?.style === "restpause" || (cfg?.straightSince !== undefined && w.date < cfg.straightSince);
       const cur = byDate.get(w.date) ?? { date: w.date, sets: 0, e1: new Map<string, number>(), hard: false };
       cur.sets += sets;
       const e1 = bestE1rm(restPause ? e.sets.slice(0, 1) : e.sets);
@@ -101,12 +95,12 @@ function sessionsOfGroup(workouts: StoredWorkout[], group: string, overrides: Gr
     const eff = effort.get(s.date);
     s.hard = !!eff && eff.all > 0 && eff.hard / eff.all >= 0.5;
   }
-  return { sessions: [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)), unconfirmed: [...unconfirmed] };
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
 export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], overrides: GroupOverrides, today: string, settings?: ExerciseSettings): PersonalRecovery[] {
   return groups.map((group) => {
-    const { sessions, unconfirmed } = sessionsOfGroup(workouts.filter((w) => w.date <= today), group, overrides, settings);
+    const sessions = sessionsOfGroup(workouts.filter((w) => w.date <= today), group, overrides, settings);
     const early: number[] = [];
     const rested: number[] = [];
     for (let i = 1; i < sessions.length; i++) {
@@ -125,7 +119,7 @@ export function analyzeRecovery(workouts: StoredWorkout[], groups: string[], ove
     }
     const typicalSets = Math.round(median(sessions.map((s) => s.sets)));
     const light = sessions.length >= 6 && sessions.filter((s) => s.hard).length / sessions.length < 0.3;
-    const base = { group, pairs: early.length + rested.length, early: { n: early.length, mean: mean(early) }, rested: { n: rested.length, mean: mean(rested) }, typicalSets, light, sessions: sessions.length, unconfirmed };
+    const base = { group, pairs: early.length + rested.length, early: { n: early.length, mean: mean(early) }, rested: { n: rested.length, mean: mean(rested) }, typicalSets, light, sessions: sessions.length };
     let factor = 1;
     if (rested.length >= 6 && mean(rested) <= -0.03) {
       // even the rested sessions drop: the muscle needs longer
