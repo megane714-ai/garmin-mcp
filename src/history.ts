@@ -5,7 +5,7 @@
  */
 
 import { bestE1rm } from "./insights";
-import type { ExerciseAdvice, SetEntry, StoredWorkout } from "./weekly-report";
+import { MACHINE_MAX_REP_TOP, type ExerciseAdvice, type SetEntry, type StoredWorkout } from "./weekly-report";
 
 export interface HistorySession {
   date: string;
@@ -57,6 +57,17 @@ export function todayTarget(last: HistorySession | undefined, advice: ExerciseAd
   const same = reps.every((r, i) => r === w.reps[i]);
   return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg で、${reps.join("・")}回（前回より、上限に届いていないセットを＋1回）`, warning };
 }
+/**
+ * The number for the watch's "N reps or more" setting. A fixed count ends the set at that number, so nothing shows how many were possible;
+ * with a lower limit the real reps are recorded. The limit is the lower end of the range; on a machine that cannot get heavier, where the
+ * range is left behind, it is what every set reached last time.
+ */
+export function watchRepFloor(advice: ExerciseAdvice | undefined, repRange: [number, number], sets: { reps: number | null }[]): number {
+  if (!advice?.atLimit) return repRange[0];
+  const reps = sets.map((s) => s.reps).filter((r): r is number => typeof r === "number" && r > 0);
+  return reps.length ? Math.min(MACHINE_MAX_REP_TOP, Math.max(repRange[0], Math.min(...reps))) : repRange[0];
+}
+
 export interface MissedExercise {
   exercise: string;
   /** "none" = not done at all; "fewer" = done with fewer sets than usual. */

@@ -27,7 +27,7 @@ import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, s
 import { weeklySessions } from "./auto-suggest";
 import { levelName, pushPullBalance, strengthLevels, type GroupLevel, type PushPull } from "./strength-level";
 import { evaluateBalance, loadFocus, MAX_FOCUS, saveFocus, type BalanceRow } from "./balance";
-import { describeMissed, exerciseHistory, missedExercises, todayTarget, type MissedExercise } from "./history";
+import { describeMissed, exerciseHistory, missedExercises, todayTarget, watchRepFloor, type MissedExercise } from "./history";
 import { assessBodyGoal, loadPhase, loadReview, PHASE_HINT, PHASE_LABEL, saveReview, suggestPhase, type Assessment, type PhaseState } from "./goal-plan";
 import { bodyBaseline, describeBaseline, loadHomeReadings, type Baseline, type HomeReading } from "./body-baseline";
 import { applyAnswer, pendingQuestions, type Question } from "./questions";
@@ -958,12 +958,15 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);
       const rest = restText(e.sets);
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `次回の重量 <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${(advice?.repRange ?? defaultRepRange(e.exercise))[0]}〜${(advice?.repRange ?? defaultRepRange(e.exercise))[1]}回</div>${plateauLine(d, e.exercise)}${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "ワークアウトを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map((q) => questionBlock(q)).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
+      const range = advice?.repRange ?? defaultRepRange(e.exercise);
+      const warmups = d.warmupCounts[e.exercise] ?? 0;
+      const watch = `<div class="sub">時計の回数設定：<b>${watchRepFloor(advice, range, e.sets)}回以上</b>（全セット共通）${warmups ? "。ウォームアップだけ「規定回数」" : ""}</div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="${changed ? "up-t" : "sub"}">${target !== null ? `次回の重量 <b>${kgText(target)}</b>` : ""}</span></div><div class="sets">前回：${escapeHtml(blocksText(e.sets))}${rest ? `　${rest}` : ""}</div>${d.warmupCounts[e.exercise] ? `<div class="sub">ウォームアップ${d.warmupCounts[e.exercise]}セットは、除いています</div>` : ""}<div class="sub">${escapeHtml(exerciseProfile(e.exercise).label)}・${range[0]}〜${range[1]}回</div>${watch}${plateauLine(d, e.exercise)}${historyBlock(sessions, e.exercise, advice)}<div class="chips">${adviceChip(advice)}${hold ? `<span class="chip hold">据え置き中</span>` : ""}${stale ? `<span class="chip hold">ワークアウト更新</span>` : ""}</div>${update ? `<div class="sub">${escapeHtml(update.reason)}</div><div style="display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "done", plan, exercise: e.exercise, value: planUpdateValue(update) }, "ワークアウトを更新した")}${postForm({ action: "plan-ack", mode: "mute", plan, exercise: e.exercise }, "この種目は通知しない", "ghost")}</div>` : ""}${d.questions.filter((q) => q.exercise === e.exercise).map((q) => questionBlock(q)).join("")}<a class="sub" href="/report/exercises#subs" style="display:block">実際の種目名が違う場合は、こちら</a></div>`;
     })
     .join("");
   const n = d.updates.filter((u) => u.plan === plan).length;
   const planMute = `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${postForm({ action: "plan-ack", mode: "mute-plan", plan }, "このワークアウトは今後、通知しない", "ghost")}${postForm({ action: "workout-hide", plan, mode: "hide" }, "このワークアウトを非表示にする", "ghost")}</div>`;
-  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${missedNote(sessions)}${rows}${planMute}</details>`;
+  return `<details${open ? " open" : ""}><summary>${escapeHtml(plan)}<span>${shortDate(latest.date)}${n ? `・<b class="warn-t">更新${n}</b>` : ""}</span></summary>${missedNote(sessions)}<div class="sub">「○回以上」の数字は、合格ラインです。そこで止めず、限界近くまで続けてください。</div>${rows}${planMute}</details>`;
 }
 
 function missedNote(sessions: StoredWorkout[]): string {

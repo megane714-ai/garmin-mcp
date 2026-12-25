@@ -110,7 +110,7 @@ export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[]
     }
     // The same number in every set, session after session, is a number the person stops at, not a limit: going lighter would be the wrong way
     if (last.reps.length >= 2 && run.slice(-2).every((s) => s.reps.length >= 2 && s.reps.every((x) => x === last.reps[0]))) {
-      out.push({ ...base, step: "push", text: `毎回、全セット${last.reps[0]}回で止めています。次は最終セットだけ、フォームを保てる限界近くまで続け、できた回数を記録します。` });
+      out.push({ ...base, step: "push", text: `毎回、全セット${last.reps[0]}回で止めています。時計が「規定回数」の設定なら「${Math.min(a.repRange[0], last.reps[0]!)}回以上」に変え、次は最終セットだけ、フォームを保てる限界近くまで続け、できた回数を記録します。` });
       continue;
     }
     const span = day(last.date) - day(run[0]!.date);

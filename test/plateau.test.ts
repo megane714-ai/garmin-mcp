@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { todayTarget } from "../src/history";
+import { todayTarget, watchRepFloor } from "../src/history";
 import { findPlateaus } from "../src/plateau";
 import { FakeKV } from "./helpers";
 import { adviseExercises, loadExerciseSettings, saveExerciseSettings, type ExerciseSettings, type StoredWorkout } from "../src/weekly-report";
@@ -66,6 +66,20 @@ describe("findPlateaus", () => {
 
 	it("bodyweight exercises work without a weight", () => {
 		expect(find([29, 20, 10, 1].map((d) => session("プルアップ", ago(d), null, [7, 7, 6])))).toMatchObject([{ step: "rest", weightKg: null }]);
+	});
+});
+
+describe("watchRepFloor", () => {
+	const sets = (reps: (number | null)[]) => reps.map((r) => ({ reps: r }));
+	it("is the lower end of the range, whatever was done last time", () => {
+		expect(watchRepFloor(undefined, [8, 12], sets([12, 8, 6]))).toBe(8);
+		expect(watchRepFloor({ atLimit: false } as never, [6, 10], sets([12, 12, 12]))).toBe(6);
+	});
+	it("on a machine at its limit, is what every set reached, up to 20", () => {
+		const limit = { atLimit: true } as never;
+		expect(watchRepFloor(limit, [6, 10], sets([14, 13, 12]))).toBe(12);
+		expect(watchRepFloor(limit, [6, 10], sets([25, 24, 23]))).toBe(20);
+		expect(watchRepFloor(limit, [10, 15], sets([null, 8]))).toBe(10);
 	});
 });
 
