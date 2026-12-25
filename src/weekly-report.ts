@@ -69,6 +69,10 @@ export interface ExerciseSetting {
 
 /** A weight-up needs this many sessions in a row at the same weight with every set at the top of the rep range (so a weight that was just raised is confirmed first). */
 export const DEFAULT_CONFIRM_SESSIONS = 2;
+/** A weight step up to this share of the weight is small: the first set then decides about the weight-up (1 kg from 20 kg). */
+export const SMALL_STEP_RATIO = 0.05;
+/** Reps to spare above the lower limit that the weakest set must be expected to keep after the step. */
+export const SMALL_STEP_MARGIN = 0.5;
 export type ExerciseSettings = Record<string, ExerciseSetting>;
 
 export const DEFAULT_REP_MIN = 8;
@@ -555,6 +559,19 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
           return workingWeight(s.sets) === weight && r.length >= 2 && r.every((x) => x >= repMax);
         }));
 
+    // Sets taken close to failure lose reps from set to set, so "every set at the top" comes very late. Where the step is small, the first set decides:
+    // at the top in the sessions to confirm, while the weakest set of any of them would still reach the lower limit with the next weight.
+    const stepped = weight === null ? null : setting.incrementKg === undefined && stackUp !== null ? stackUp : round(weight + step, 2);
+    const smallStep = weight !== null && stepped !== null && stepped > weight && stepped - weight <= weight * SMALL_STEP_RATIO + 1e-9 && !(cap !== undefined && weight >= cap);
+    const judged = list.slice(-Math.max(2, confirm));
+    const firstSetReady =
+      smallStep &&
+      judged.length >= Math.max(2, confirm) &&
+      judged.every((s) => {
+        const r = repsAt(s.sets, weight);
+        return workingWeight(s.sets) === weight && r.length >= 2 && r[0]! >= repMax && (weight! / stepped!) * (30 + Math.min(...r)) - 30 >= repMin + SMALL_STEP_MARGIN;
+      });
+
     let action: Action;
     let next: number | null = weight;
     let target: string;
@@ -582,6 +599,11 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "machine_max";
       target = `${weight}kgのまま、1回ごとの質を上げる`;
       reason = `${limitName}の上限（${cap}kg）で、全${reps.length}セットが${Math.max(repMax, MACHINE_MAX_REP_TOP)}回以上です。次のどれかで負荷を上げます：下ろす動作を3〜4秒かける／伸ばしきった位置で1秒止める／片脚（片腕）ずつ行う／セット間の休憩を短くする／レストポーズで追い込む／セット数を1つ増やす。`;
+    } else if (firstSetReady && !(allAtTop && confirmed)) {
+      action = "increase";
+      next = stepped;
+      target = `${repMin}〜${repMax}回`;
+      reason = `1セット目が${judged.length}回続けて上限${repMax}回に届き、${stepped}kgでも最後のセットが下限${repMin}回を保てる見込みのため、重量を上げます。`;
     } else if (allAtTop && !confirmed) {
       action = "hold";
       target = `全セット${repMax}回（同じ重量で、もう一度）`;
@@ -611,7 +633,9 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     } else {
       action = "add_reps";
       target = `全セット${repMax}回（最少は${fewest}回）`;
-      reason = `まだ全セットが${repMax}回に届いていません（最少${fewest}回）。同じ重量で、少ないセットから回数を伸ばします。`;
+      reason = smallStep
+        ? `1セット目が${Math.max(2, confirm)}回続けて${repMax}回に届き、最後のセットにも余裕があれば、${stepped}kgにします（最少${fewest}回）。同じ重量で、回数を伸ばします。`
+        : `まだ全セットが${repMax}回に届いていません（最少${fewest}回）。同じ重量で、少ないセットから回数を伸ばします。`;
     }
 
     result.push({

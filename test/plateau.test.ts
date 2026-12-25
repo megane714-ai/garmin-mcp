@@ -103,3 +103,35 @@ describe("going from rest-pause to straight sets", () => {
 		expect(await loadExerciseSettings(kv)).toEqual({ a: { repMax: 12, straightSince: "2026-12-25" }, b: { style: "restpause" } });
 	});
 });
+
+describe("weight-up decided by the first set, where 1 kg is a small step", () => {
+	const PRESS = "インクライン・ダンベル・ベンチプレス"; // 6 to 10 reps
+	const advise = (kg: number, all: number[][], settings: ExerciseSettings = {}, name = PRESS) =>
+		adviseExercises(all.map((r, i) => session(name, ago((all.length - i) * 4), kg, r)), settings, TODAY)[0]!;
+
+	it("goes up when the first set was at the top twice and the last one can keep the lower limit", () => {
+		expect(advise(29, [[10, 9, 8], [11, 9, 8]])).toMatchObject({ action: "increase", nextWeightKg: 30 });
+	});
+
+	it("does not go up after one session, on a weak last set, or when an earlier session was at another weight", () => {
+		expect(advise(29, [[9, 8, 8], [10, 9, 8]]).action).toBe("add_reps");
+		expect(advise(29, [[10, 8, 7], [10, 8, 7]]).action).toBe("add_reps");
+		const w = [session(PRESS, ago(8), 28, [10, 9, 8]), session(PRESS, ago(4), 29, [10, 9, 8])];
+		expect(adviseExercises(w, {}, TODAY)[0]!.action).toBe("add_reps");
+	});
+
+	it("light dumbbells still need every set at the top", () => {
+		const curl = { [CURL]: { repMin: 8, repMax: 12 } };
+		expect(advise(12, [[12, 11, 11], [12, 11, 11]], curl, CURL).action).toBe("add_reps");
+		expect(advise(19, [[10, 9, 9], [10, 9, 9]]).action).toBe("add_reps");
+		expect(advise(20, [[10, 9, 9], [10, 9, 9]])).toMatchObject({ action: "increase", nextWeightKg: 21 });
+	});
+
+	it("respects a hold, rest-pause, a longer confirmation and the heaviest dumbbells", () => {
+		const good = [[10, 9, 9], [10, 9, 9]];
+		expect(advise(29, good, { [PRESS]: { holdUntil: "2027-01-10" } }).action).toBe("hold_weight");
+		expect(advise(29, good, { [PRESS]: { style: "restpause" } }).action).toBe("hold_restpause");
+		expect(advise(29, good, { [PRESS]: { confirmSessions: 3 } }).action).toBe("add_reps");
+		expect(advise(40, good).action).not.toBe("increase");
+	});
+});

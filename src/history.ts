@@ -51,7 +51,7 @@ export function todayTarget(last: HistorySession | undefined, advice: ExerciseAd
   if (w.reps.length >= 3 && firstToLast < 0.65) warning = "セットを重ねるごとに、回数が大きく落ちています。休憩を少し延ばすか、重量を少し下げると、全セットの質が保てます。";
   if (advice?.action === "increase" && advice.nextWeightKg !== null) {
     const reps = w.reps.map(() => lo);
-    return { weightKg: advice.nextWeightKg, reps, text: `${advice.nextWeightKg}kg で、まず${lo}回を目標に（前回は全セット上限に届いたので、重量アップ）`, warning };
+    return { weightKg: advice.nextWeightKg, reps, text: `${advice.nextWeightKg}kg で、まず${lo}回以上を目標に（重量アップの条件に届いたため）`, warning };
   }
   const reps = w.reps.map((r) => (r >= hi ? r : r + 1)); // never fewer than last time
   const same = reps.every((r, i) => r === w.reps[i]);
