@@ -53,9 +53,9 @@ export function todayTarget(last: HistorySession | undefined, advice: ExerciseAd
     const reps = w.reps.map(() => lo);
     return { weightKg: advice.nextWeightKg, reps, text: `${advice.nextWeightKg}kg で、まず${lo}回を目標に（前回は全セット上限に届いたので、重量アップ）`, warning };
   }
-  const reps = w.reps.map((r) => Math.min(hi, r + 1));
+  const reps = w.reps.map((r) => (r >= hi ? r : r + 1)); // never fewer than last time
   const same = reps.every((r, i) => r === w.reps[i]);
-  return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg で、${reps.join("・")}回（前回より、各セット＋1回）`, warning };
+  return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg で、${reps.join("・")}回（前回より、上限に届いていないセットを＋1回）`, warning };
 }
 export interface MissedExercise {
   exercise: string;

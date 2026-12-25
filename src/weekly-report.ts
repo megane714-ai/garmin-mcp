@@ -63,6 +63,8 @@ export interface ExerciseSetting {
   warmupSets?: number;
   /** How many sessions in a row (at the same weight) must reach the top of the rep range before the weight goes up (1 to 4). Not set = DEFAULT_CONFIRM_SESSIONS. */
   confirmSessions?: number;
+  /** The day the exercise went from rest-pause to straight sets ("YYYY-MM-DD"): older reps include the ones added after a pause, so they are not judged. */
+  straightSince?: string;
 }
 
 /** A weight-up needs this many sessions in a row at the same weight with every set at the top of the rep range (so a weight that was just raised is confirmed first). */
@@ -199,7 +201,20 @@ export async function loadExerciseSettings(kv: KvLike): Promise<ExerciseSettings
 }
 
 export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSettings): Promise<void> {
-  await kv.put(SETTINGS_KEY, JSON.stringify(settings));
+  const before = await loadExerciseSettings(kv);
+  const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10); // Japan time
+  const next: ExerciseSettings = {};
+  for (const [name, setting] of Object.entries(settings)) {
+    const { straightSince: given, ...rest } = setting;
+    const since = rest.style === "restpause" ? undefined : before[name]?.style === "restpause" ? today : (given ?? before[name]?.straightSince);
+    next[name] = since ? { ...rest, straightSince: since } : rest;
+  }
+  // the settings page leaves out an exercise whose row is empty: keep the day of the change for it
+  for (const [name, old] of Object.entries(before)) {
+    const since = old.style === "restpause" ? today : old.straightSince;
+    if (!next[name] && since) next[name] = { straightSince: since };
+  }
+  await kv.put(SETTINGS_KEY, JSON.stringify(next));
 }
 
 // ---------------------------------------------------------------- Warm-up sets
@@ -506,7 +521,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
   for (const raw of workouts) if (raw.source === "manual" || raw.venue === "gym") for (const e of cleanWorkout(raw).workout.exercises) machineNames.add(e.exercise);
 
   const result: ExerciseAdvice[] = [];
-  for (const [name, list] of sessions) {
+  for (const [name, every] of sessions) {
+    const since = settings[name]?.straightSince;
+    const straight = since ? every.filter((s) => s.date >= since) : every;
+    const list = straight.length ? straight : every.slice(-1);
     const last = list[list.length - 1]!;
     const previous = list.length > 1 ? list[list.length - 2]! : null;
     const setting = settings[name] ?? {};
@@ -546,6 +564,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
       action = "hold_restpause";
       target = `ストレートで全セット${repMax}回`;
       reason = `レストポーズ種目のため、連続で何回できたか分かりません。重量は据え置き。小休止なしで全セット${repMax}回に届いたら、+${step}kgにします。`;
+    } else if (!straight.length) {
+      action = "hold";
+      target = "同じ重量で、続けてできた回数を記録";
+      reason = "ストレートに変えてからの記録がまだないため、判定を休んでいます。前の回数には、小休止のあとの回数が含まれています。";
     } else if (setting.holdUntil && setting.holdUntil >= today && weight !== null) {
       action = "hold_weight";
       target = `${repMax}回を、フォームと可動域を整えながら`;

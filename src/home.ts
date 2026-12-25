@@ -314,7 +314,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     balance: evaluateBalance(split, targets, focus, today),
     records: detectRecords(split, today, 3),
     deload: deloadCheck(split, (await Promise.all([0, 1, 2, 3, 4].map((i) => loadCondition(kv, shiftDate(today, -i))))).filter((c): c is Condition => c !== null), today),
-    plateaus: findPlateaus(split, advice, today),
+    plateaus: findPlateaus(split, advice, today, settings),
     rest: restAnalysis(split, today),
     phase: await loadPhase(kv),
     assessment: assessBodyGoal(bodyBaseline(body, homeReadings, today), goals.long, today),
@@ -530,7 +530,7 @@ function insightCards(d: Data): string {
   const del = d.deload.message ? `<div class="card warn"><b>軽い週の提案</b><div class="sub" style="margin-top:4px">${escapeHtml(d.deload.message)}</div></div>` : "";
   // one stalled exercise only (the longest); a lighter week comes first, so nothing is shown next to it. The others are marked on their own rows
   const p = d.deload.message ? undefined : d.plateaus[0];
-  const plateau = p ? `<div class="card"><span class="chip hold">停滞</span> <b class="ink">${escapeHtml(p.exercise)}</b><div class="sub" style="margin-top:4px">${escapeHtml(describePlateau(p))}</div></div>` : "";
+  const plateau = p ? `<div class="card"><span class="chip hold">次の一手</span> <b class="ink">${escapeHtml(p.exercise)}</b><div class="sub" style="margin-top:4px">${escapeHtml(describePlateau(p))}</div></div>` : "";
   return rec + del + plateau;
 }
 
@@ -693,7 +693,7 @@ function recentBody(d: Data, plan: string, sessions: StoredWorkout[]): string {
       const advice = d.advice.find((x) => x.exercise === e.exercise);
       const hist = exerciseHistory(sessions, e.exercise, 2);
       const target = todayTarget(hist[0], advice, advice?.repRange ?? defaultRepRange(e.exercise));
-      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${plateauLine(d, e.exercise) || (target ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : "")}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
+      return `<div class="ex"><div class="top"><span class="nm">${escapeHtml(e.exercise)}</span><span class="sub">${shortDate(latest.date)}</span></div><div class="sets">${escapeHtml(blocksText(e.sets))}</div>${target && !d.plateaus.some((p) => p.exercise === e.exercise && ["swap", "limit"].includes(p.step)) ? `<div class="sub"><b>今日の目標：</b>${escapeHtml(target.text)}</div>` : ""}${plateauLine(d, e.exercise)}${target?.warning ? `<div class="sub warn-t">${escapeHtml(target.warning)}</div>` : ""}</div>`;
     })
     .join("");
   const notes = missedBlock(missed);
@@ -953,7 +953,7 @@ function planSheet(d: Data, plan: string, sessions: StoredWorkout[], open: boole
       const advice = d.advice.find((x) => x.exercise === e.exercise);
       const now = workingKg(e.sets);
       const hold = d.holds.some((h) => h.exercise === e.exercise);
-      const target = update ? update.newKg : advice?.action === "increase" && advice.nextWeightKg !== null ? advice.nextWeightKg : (!d.deload.message && d.plateaus.find((p) => p.exercise === e.exercise)?.nextWeightKg) || now;
+      const target = update ? update.newKg : advice?.action === "increase" && advice.nextWeightKg !== null ? advice.nextWeightKg : now;
       const changed = target !== null && now !== null && target !== now;
       const first = e.sets.find((s) => typeof s.reps === "number" && s.reps > 0 && typeof s.weightKg === "number" && s.weightKg > 0)?.weightKg ?? null;
       const stale = !!update || (first !== null && target !== null && target !== first);

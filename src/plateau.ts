@@ -1,33 +1,32 @@
 /**
  * Exercises that have stopped moving, with ONE next step for each (worked out in code, no AI).
  *
- * Stalled = the last three sessions or more used the same weight and none of them beat the first one in total reps.
- * The steps come in order, so the same exercise is told the next thing only when the one before did not help:
- *   1. rest 120 seconds between sets (skipped when the record shows that already) and check the sleep
- *   2. take about 10% off and build up again from the top of the rep range
- *   3. swap it for a similar exercise (after step 2 was tried, or after four weeks)
+ * No progress = none of the sessions at the present weight beat the first of them in total reps.
+ * Reps go up and down by one or two from day to day, so a few sessions prove little: a person who is getting stronger by 1% a week
+ * often has three sessions without a new best. How long to wait therefore depends on what the step costs.
+ *   - After 3 sessions, only what cannot hurt: rest-pause sets are counted straight; sets that always stop at the same number go on in
+ *     the last set (nothing shows that it was the limit); a machine at the end of its stack gets more reps.
+ *   - After 4 sessions and 3 weeks: rest 120 seconds and check the sleep.
+ *   - After 6 weeks, or when a lighter weight was tried already (the weight-up rule asks for that by itself when the reps are too low): a similar exercise.
  * An exercise that is due for a weight-up, or that the person chose to hold, is not stalled.
  */
-import { ladderFor, levelBelow } from "./machine-ladder";
-import { MACHINE_MAX_REP_TOP, repsAt, workingWeight, type ExerciseAdvice, type SetEntry, type StoredWorkout } from "./weekly-report";
+import { MACHINE_MAX_REP_TOP, repsAt, workingWeight, type ExerciseAdvice, type ExerciseSettings, type SetEntry, type StoredWorkout } from "./weekly-report";
 
 export interface Plateau {
   exercise: string;
   /** Sessions in a row without progress (3 or more). */
   sessions: number;
   weightKg: number | null;
-  step: "straight" | "rest" | "lighter" | "swap" | "limit";
-  /** The weight to use next, only for "lighter". */
-  nextWeightKg: number | null;
+  step: "straight" | "push" | "rest" | "swap" | "limit";
   text: string;
 }
 
 export const PLATEAU_SESSIONS = 3;
 const RECENT_DAYS = 21;
 const WINDOW_DAYS = 60;
-const SWAP_SESSIONS = 6;
-const SWAP_DAYS = 28;
-const LONG_REST_SEC = 115;
+const STALL_SESSIONS = 4;
+const REST_DAYS = 21;
+const SWAP_DAYS = 42;
 
 const day = (d: string): number => Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 86400000);
 
@@ -35,7 +34,6 @@ interface Session {
   date: string;
   weight: number | null;
   reps: number[];
-  rests: number[];
 }
 
 function sessionsByExercise(workouts: StoredWorkout[], today: string): Map<string, Session[]> {
@@ -59,8 +57,7 @@ function sessionsByExercise(workouts: StoredWorkout[], today: string): Map<strin
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([date, sets]) => {
           const weight = workingWeight(sets);
-          const rests = sets.slice(0, -1).map((s) => s.restSec).filter((r): r is number => typeof r === "number" && r >= 20 && r < 600);
-          return { date, weight, reps: repsAt(sets, weight), rests };
+          return { date, weight, reps: repsAt(sets, weight) };
         }),
     );
   }
@@ -87,32 +84,19 @@ function stalledRun(list: Session[]): Session[] {
   return run;
 }
 
-function median(values: number[]): number | null {
-  if (!values.length) return null;
-  return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
-}
-
-/** About 10% lighter: a level of the machine's stack, or whole kilograms. Null when there is nothing lighter. */
-function lighterWeight(exercise: string, weight: number): number | null {
-  const goal = weight * 0.9;
-  const ladder = ladderFor(exercise, weight);
-  if (ladder) return ladder.filter((x) => x <= goal + 0.05).pop() ?? levelBelow(ladder, weight);
-  const next = Math.min(Math.round(goal), Math.ceil(weight) - 1);
-  return next >= 1 ? next : null;
-}
-
-export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[], today: string): Plateau[] {
+export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[], today: string, settings: ExerciseSettings = {}): Plateau[] {
   const out: Plateau[] = [];
   const sessions = sessionsByExercise(workouts, today);
   for (const a of advice) {
     if (a.action === "increase" || a.action === "hold_weight" || a.action === "machine_max") continue;
-    const list = sessions.get(a.exercise);
+    const since = settings[a.exercise]?.straightSince ?? "";
+    const list = sessions.get(a.exercise)?.filter((s) => s.date >= since);
     const last = list?.[list.length - 1];
     if (!list || !last || day(today) - day(last.date) > RECENT_DAYS) continue;
     const run = stalledRun(list);
     if (run.length < PLATEAU_SESSIONS) continue;
     const { weight } = last;
-    const base = { exercise: a.exercise, sessions: run.length, weightKg: weight, nextWeightKg: null };
+    const base = { exercise: a.exercise, sessions: run.length, weightKg: weight };
     const top = a.repRange[1];
 
     if (a.style === "restpause") {
@@ -124,14 +108,17 @@ export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[]
       out.push({ ...base, step: "limit", text: stretch ? `これ以上重くできないので、全セット${MACHINE_MAX_REP_TOP}回を目標に、1回ずつ増やします。` : "これ以上重くできないので、下ろす動作に3〜4秒かけます。回数が落ちても構いません。" });
       continue;
     }
+    // The same number in every set, session after session, is a number the person stops at, not a limit: going lighter would be the wrong way
+    if (last.reps.length >= 2 && run.slice(-2).every((s) => s.reps.length >= 2 && s.reps.every((x) => x === last.reps[0]))) {
+      out.push({ ...base, step: "push", text: `毎回、全セット${last.reps[0]}回で止めています。次は最終セットだけ、フォームを保てる限界近くまで続け、できた回数を記録します。` });
+      continue;
+    }
+    const span = day(last.date) - day(run[0]!.date);
+    if (run.length < STALL_SESSIONS || span < REST_DAYS) continue;
     const before = list.slice(0, list.length - run.length);
     const triedLighter = weight !== null && before.some((s, i) => s.weight !== null && s.weight < weight && before.slice(0, i).some((x) => x.weight === weight));
-    const lighter = weight === null ? null : lighterWeight(a.exercise, weight);
-    const restNow = median(run.flatMap((s) => s.rests));
-    if (triedLighter || (run.length >= SWAP_SESSIONS && day(last.date) - day(run[0]!.date) >= SWAP_DAYS)) {
+    if (triedLighter || span >= SWAP_DAYS) {
       out.push({ ...base, step: "swap", text: "同じ部位の似た種目に、4週間ほど替えます。" });
-    } else if (lighter !== null && (run.length > PLATEAU_SESSIONS + 1 || (restNow !== null && restNow >= LONG_REST_SEC))) {
-      out.push({ ...base, step: "lighter", nextWeightKg: lighter, text: `${lighter}kgに下げ、全セット${top}回から積み直します。` });
     } else {
       out.push({ ...base, step: "rest", text: "セット間の休憩を120秒にそろえます。睡眠が足りているかも確認します。" });
     }
@@ -139,4 +126,4 @@ export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[]
   return out.sort((a, b) => b.sessions - a.sessions || a.exercise.localeCompare(b.exercise, "ja"));
 }
 
-export const describePlateau = (p: Plateau): string => `停滞（${p.sessions}回続けて伸びなし）。次の一手：${p.text}`;
+export const describePlateau = (p: Plateau): string => `${p.sessions}回続けて伸びなし。次の一手：${p.text}`;
