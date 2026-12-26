@@ -307,13 +307,57 @@ export async function generateBrief(env: LlmEnv, kv: KvLike, ctx: CoachContext, 
     const { system, user } = briefPrompts(ctx);
     const { text } = await call(env, system, user);
     const clean = text.replace(/\s+/g, " ").trim().slice(0, 400);
-    if (!clean) return null;
+    if (!clean) {
+      await saveBriefError(kv, ctx.date, "AIの答えが空でした");
+      return null;
+    }
     await kv.put(briefKey(ctx.date), clean, { expirationTtl: 3 * 86400 });
+    await saveBriefError(kv, ctx.date, "");
     await kv.put(stampKey(ctx.date), `${conditionStamp(ctx.condition as { date?: unknown } | null)}#${plan}`, { expirationTtl: 3 * 86400 });
     return clean;
-  } catch {
+  } catch (error) {
+    // the reason is shown on the card (HTTP status, model name: never a key or health data)
+    await saveBriefError(kv, ctx.date, error instanceof Error ? error.message : "error");
     return null;
   }
+}
+
+const errorKey = (date: string): string => `coach:brief-err:${date}`;
+
+async function saveBriefError(kv: KvLike, date: string, reason: string): Promise<void> {
+  try {
+    await kv.put(errorKey(date), reason.replace(/\s+/g, " ").slice(0, 80), { expirationTtl: 86400 });
+  } catch {
+    // only a note
+  }
+}
+
+/** Why the last try to write today's word failed (empty when the last try worked or none failed). */
+export async function loadBriefError(kv: KvLike, date: string): Promise<string | null> {
+  return (await kv.get(errorKey(date))) || null;
+}
+
+// ---- writing the word again: how often
+
+export const REDO_MAX_WRITTEN = 3;
+export const REDO_MAX_FAILED = 8;
+export const REDO_GAP_MS = 30 * 60 * 1000;
+
+function parseRedo(raw: string | null): { written: number; last: number; failed: number } {
+  const [written = 0, last = 0, failed = 0] = (raw ?? "").split("|").map((x) => Number(x) || 0);
+  return { written, last, failed };
+}
+
+/** Whether the word may be written again now: at most 3 written ones a day, and a failed try does not use one up (at most 8 failed tries), 30 minutes apart. */
+export function redoAllowed(raw: string | null, nowMs: number): boolean {
+  const r = parseRedo(raw);
+  return r.written < REDO_MAX_WRITTEN && r.failed < REDO_MAX_FAILED && nowMs - r.last > REDO_GAP_MS;
+}
+
+/** The new record: with ok undefined the try is only started (the time is set so that it is not repeated within 30 minutes), then true/false for its end. */
+export function redoRecord(raw: string | null, nowMs: number, ok?: boolean): string {
+  const r = parseRedo(raw);
+  return `${r.written + (ok === true ? 1 : 0)}|${nowMs}|${r.failed + (ok === false ? 1 : 0)}`;
 }
 
 // ---------------------------------------------------------------- Chat

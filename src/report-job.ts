@@ -17,7 +17,7 @@ import { fetchActivitySets } from "./activity-sets";
 import { summarizeDailySummary, summarizeHrv, summarizeSleep } from "./format";
 import { GarminClient } from "./garmin";
 import { appPage, ensureBrief, handleHome, planStamp, sessionCookie, sessionValid } from "./home";
-import { briefIsStale } from "./coach";
+import { briefIsStale, redoAllowed, redoRecord } from "./coach";
 import { extractCondition, hasCondition, latestCondition, saveCondition } from "./recovery";
 import { autoBackup } from "./backup";
 import { notifyDigest, handleTelegramWebhook, linkify, registerWebhook, reportButtons, siteOrigin } from "./telegram-bot";
@@ -666,10 +666,11 @@ export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobRes
     const condition = await latestCondition(kv, date, shiftDate);
     if (await briefIsStale(kv, date, condition, await planStamp(kv, date))) {
       const key = `coach:brief-redo:${date}`;
-      const [count, last] = ((await kv.get(key)) ?? "0|0").split("|").map(Number) as [number, number];
-      if (count < 3 && now.getTime() - last > 30 * 60 * 1000) {
-        await kv.put(key, `${count + 1}|${now.getTime()}`, { expirationTtl: 86400 });
-        await ensureBrief(env, kv, now, true);
+      const raw = await kv.get(key);
+      if (redoAllowed(raw, now.getTime())) {
+        await kv.put(key, redoRecord(raw, now.getTime()), { expirationTtl: 86400 });
+        const text = await ensureBrief(env, kv, now, true);
+        await kv.put(key, redoRecord(raw, now.getTime(), Boolean(text)), { expirationTtl: 86400 });
       }
     }
   } catch {

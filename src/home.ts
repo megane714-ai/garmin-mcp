@@ -22,7 +22,7 @@ import { askAi, type LlmEnv } from "./weekly-report";
 import { dayView, describeDay, effectiveWeek, isDate, loadMonthsFor, loadRecurring, weekDigestOf, type CalMonth, type Recurring } from "./calendar";
 import { buildBackup, lastAutoBackup, lastBackup, restoreBackup, sendBackupToTelegram, type BackupEnv, type TgFileCall } from "./backup";
 import { calendarHtml, inputHtml, loadCalView, planCard, saveDayForm, saveMonthForm, saveRecurringForm, type CalView } from "./calendar-view";
-import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, briefIsStale, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
+import { addProposals, dismissPending, askCoach, DEFAULT_PLACE, decideProposal, describeProposal, briefIsStale, loadBriefError, fetchWeather, generateBrief, loadBrief, loadChat, loadPlace, loadProposals, setPlaceByName, type ChatTurn, type CoachContext, type Place, type Proposal, type Weather } from "./coach";
 import { deriveMid, loadMidState, longPace, longStartFor, midKey, midProgress, saveMidState, STATUS_LABEL, type LongPace, type MidProgress, type MidState } from "./midgoal";
 import { weeklySessions } from "./auto-suggest";
 import { levelName, pushPullBalance, strengthLevels, type GroupLevel, type PushPull } from "./strength-level";
@@ -153,7 +153,7 @@ export interface Data {
   rest: RestRow[];
   phase: PhaseState | null;
   assessment: Assessment | null;
-  coach: { brief: string | null; briefStale?: boolean; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
+  coach: { brief: string | null; briefStale?: boolean; briefError?: string | null; weather: Weather | null; pending: Proposal[]; chat: ChatTurn[]; place: Place };
 }
 
 function sundayOf(date: string): string {
@@ -229,7 +229,12 @@ export async function ensureBrief(env: HomeEnv, kv: KvLike, now: Date, force = f
     if (have) return have;
   }
   const d = await gather(kv, now);
-  const weather = await ensureWeather(kv, today, force);
+  let weather: Weather | null = null;
+  try {
+    weather = await ensureWeather(kv, today, force);
+  } catch {
+    weather = await cachedWeather(kv, today); // the weather is a courtesy: the word is written without it
+  }
   return generateBrief(env, kv, coachContext(d, weather), call, await planStamp(kv, today));
 }
 
@@ -321,6 +326,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     coach: {
       brief: await loadBrief(kv, today),
       briefStale: await briefIsStale(kv, today, condition, await planStamp(kv, today)),
+      briefError: await loadBriefError(kv, today),
       weather: await cachedWeather(kv, today),
       pending: (await loadProposals(kv)).filter((p) => p.status === "pending"),
       chat: (await loadChat(kv)).slice(-8),
@@ -767,7 +773,7 @@ function weatherText(w: Weather | null): string {
 function coachCard(d: Data): string {
   const c = d.coach;
   const body = c.brief
-    ? `<div style="line-height:1.5;font-size:13px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden${c.briefStale ? ";opacity:.55" : ""}">${escapeHtml(c.brief)}</div>${c.briefStale ? `<div class="warn-t" style="font-size:11px">データの更新前に書いた内容です。書き直します。</div>` : ""}`
+    ? `<div style="line-height:1.5;font-size:13px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden${c.briefStale ? ";opacity:.55" : ""}">${escapeHtml(c.brief)}</div>${c.briefStale ? `<div class="warn-t" style="font-size:11px">${c.briefError ? `書き直しに失敗しました（${escapeHtml(c.briefError)}）。自動で、また試します。` : "データの更新前に書いた内容です。書き直します。"}</div>` : ""}`
     : `<div class="sub">今日の一言は、まだありません。朝の確認の時刻に作ります。</div>${postForm({ action: "coach-brief" }, "今すぐ作る")}`;
   return `<div class="card" style="margin:0;padding:10px"><div class="sub" style="font-size:11px">コーチから${c.weather ? `　${weatherText(c.weather)}` : ""}</div>${body}<a class="linkcard" href="/report/home?tab=coach" style="display:block;margin-top:6px;font-size:12px"><b>全文・相談 ›</b>${c.pending.length ? `<span class="warn-t">（承認待ち${c.pending.length}件）</span>` : ""}</a></div>`;
 }
