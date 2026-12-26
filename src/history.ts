@@ -55,7 +55,8 @@ export function todayTarget(last: HistorySession | undefined, advice: ExerciseAd
   }
   const reps = w.reps.map((r) => (r >= hi ? r : r + 1)); // never fewer than last time
   const same = reps.every((r, i) => r === w.reps[i]);
-  return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg で、${reps.join("・")}回（前回より、上限に届いていないセットを＋1回）`, warning };
+  const remaining = w.reps.reduce((sum, r) => sum + Math.max(0, hi - r), 0);
+  return { weightKg: w.kg, reps, text: same ? `${w.kg}kg で、全セット${hi}回（上限）を維持できれば、次回は重量アップ` : `${w.kg}kg。合格＝前回と同じ（${w.reps.join("・")}回）／挑戦＝上限に届いていないセットを、どこか1つでも＋1回（全部なら${reps.join("・")}回）。全セット${hi}回まで、あと合計${remaining}回`, warning };
 }
 /**
  * The number for the watch's "N reps or more" setting. A fixed count ends the set at that number, so nothing shows how many were possible;

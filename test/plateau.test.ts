@@ -88,6 +88,18 @@ describe("todayTarget", () => {
 		const target = todayTarget({ date: TODAY, sets: [12, 9, 8].map((reps) => ({ reps, weightKg: 24, durationSec: 40, restSec: 90 })), e1rm: null } as never, undefined, [6, 10]);
 		expect(target?.reps).toEqual([12, 10, 9]);
 	});
+
+	it("names a pass line (the same as last time), a challenge (+1) and the distance to the top", () => {
+		const target = todayTarget({ date: TODAY, sets: [10, 9, 8].map((reps) => ({ reps, weightKg: 24, durationSec: 40, restSec: 90 })), e1rm: null } as never, undefined, [8, 12]);
+		expect(target?.text).toContain("合格＝前回と同じ（10・9・8回）");
+		expect(target?.text).toContain("挑戦＝");
+		expect(target?.text).toContain("全セット12回まで、あと合計9回");
+	});
+
+	it("at the top of the range it asks to keep it", () => {
+		const target = todayTarget({ date: TODAY, sets: [12, 12, 12].map((reps) => ({ reps, weightKg: 24, durationSec: 40, restSec: 90 })), e1rm: null } as never, undefined, [8, 12]);
+		expect(target?.text).toContain("維持できれば、次回は重量アップ");
+	});
 });
 
 describe("going from rest-pause to straight sets", () => {
