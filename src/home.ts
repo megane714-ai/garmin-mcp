@@ -310,7 +310,7 @@ export async function gather(kv: KvLike, now: Date, hooks: HomeHooks = {}): Prom
     baseline: bodyBaseline(body, homeReadings, today),
     mid: { state: null, progress: null },
     longPace: null,
-    levels: strengthLevels(split, bodyBaseline(body, homeReadings, today)?.weightKg ?? null, today),
+    levels: strengthLevels(split, bodyBaseline(body, homeReadings, today)?.weightKg ?? null, today, settings),
     pushPull: pushPullBalance(split, today),
     hidden,
     suggestedNow: [],

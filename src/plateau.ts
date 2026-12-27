@@ -10,7 +10,7 @@
  *   - After 6 weeks, or when a lighter weight was tried already (the weight-up rule asks for that by itself when the reps are too low): a similar exercise.
  * An exercise that is due for a weight-up, or that the person chose to hold, is not stalled.
  */
-import { MACHINE_MAX_REP_TOP, repsAt, workingWeight, type ExerciseAdvice, type ExerciseSettings, type SetEntry, type StoredWorkout } from "./weekly-report";
+import { MACHINE_MAX_REP_TOP, comparableSince, repsAt, workingWeight, type ExerciseAdvice, type ExerciseSettings, type SetEntry, type StoredWorkout } from "./weekly-report";
 
 export interface Plateau {
   exercise: string;
@@ -89,7 +89,7 @@ export function findPlateaus(workouts: StoredWorkout[], advice: ExerciseAdvice[]
   const sessions = sessionsByExercise(workouts, today);
   for (const a of advice) {
     if (a.action === "increase" || a.action === "hold_weight" || a.action === "machine_max") continue;
-    const since = settings[a.exercise]?.straightSince ?? "";
+    const since = comparableSince(settings[a.exercise]);
     const list = sessions.get(a.exercise)?.filter((s) => s.date >= since);
     const last = list?.[list.length - 1];
     if (!list || !last || day(today) - day(last.date) > RECENT_DAYS) continue;

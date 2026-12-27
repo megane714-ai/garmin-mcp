@@ -8,7 +8,7 @@
  * Only exercises with a standard are judged (no standard: not judged), and the weights of different exercises are never compared directly.
  */
 
-import type { StoredWorkout } from "./weekly-report";
+import type { ExerciseSettings, StoredWorkout } from "./weekly-report";
 
 export const LEVEL_NAMES = ["初心者", "初級", "中級", "上級", "エリート"];
 
@@ -31,7 +31,7 @@ export const STANDARDS: Standard[] = [
   { key: "dbbench", group: "胸", label: "ダンベルベンチプレス", ratios: [0.2, 0.35, 0.5, 0.7, 0.9], perDumbbell: true, match: /^ダンベル・ベンチプレス$/ },
   { key: "dbbench-incline", group: "胸", label: "インクライン・ダンベルプレス", ratios: [0.2, 0.35, 0.5, 0.7, 0.9], perDumbbell: true, match: /インクライン.*ダンベル.*(ベンチ|プレス)|ダンベル.*インクライン.*(ベンチ|プレス)/, factor: 0.85 },
   { key: "dbfly", group: "胸", label: "ダンベルフライ", ratios: [0.08, 0.19, 0.3, 0.45, 0.63], perDumbbell: true, match: /ダンベル.?フライ/ },
-  { key: "pullup", group: "背中", label: "懸垂", ratios: [1, 6, 13, 24, 34], perDumbbell: false, reps: true, match: /^(?!.*アシスト).*(懸垂|プルアップ|チンニング|チンアップ)/ },
+  { key: "pullup", group: "背中", label: "懸垂", ratios: [1, 6, 13, 24, 34], perDumbbell: false, reps: true, match: /^(?!.*アシス[トテ]).*(懸垂|プルアップ|チンニング|チンアップ)/ },
   { key: "dips", group: "胸", label: "ディップス", ratios: [3, 10, 20, 31, 43], perDumbbell: false, reps: true, match: /^(?!.*ベンチ).*ディップ/ },
   { key: "lpd", group: "背中", label: "ラットプルダウン", ratios: [0.49, 0.75, 1.0, 1.32, 1.64], perDumbbell: false, match: /ラットプルダウン/ },
   { key: "row", group: "背中", label: "シーテッドロー", ratios: [0.48, 0.81, 1.11, 1.48, 1.85], perDumbbell: false, match: /シーテッド.*ロー(?!イング)|ケーブルロー/ },
@@ -111,7 +111,7 @@ export interface GroupLevel {
 const day = (d: string): number => Math.floor(new Date(`${d}T00:00:00Z`).getTime() / 86400000);
 
 /** Levels per group over the last 56 days, for the exercises that have a standard. Groups without any such exercise are left out. */
-export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, today: string): GroupLevel[] {
+export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, today: string, settings: ExerciseSettings = {}): GroupLevel[] {
   if (!bodyKg || bodyKg <= 0) return [];
   const best = new Map<string, { e1: number; sessions: Set<string>; std: Standard }>();
   for (const w of split) {
@@ -119,7 +119,7 @@ export function strengthLevels(split: StoredWorkout[], bodyKg: number | null, to
     if (age < 0 || age > 55) continue;
     for (const e of w.exercises) {
       const std = standardFor(e.exercise);
-      if (!std) continue;
+      if (!std || w.date < (settings[e.exercise]?.formSince ?? "")) continue; // reps from before a change of form say nothing about the level now
       const v = std.reps ? bestBodyweightReps(e.sets) : e1rmShort(e.sets);
       if (v === null) continue;
       const cur = best.get(e.exercise) ?? { e1: 0, sessions: new Set<string>(), std };

@@ -65,6 +65,7 @@ import {
   DEFAULT_REP_MAX,
   DEFAULT_REP_MIN,
   defaultRepRange,
+  markPullupFormOnce,
   resetRepRangesOnce,
   GOAL_LEVELS,
   knownExercises,
@@ -623,6 +624,7 @@ export async function alertIfKeyProblem(env: ReportJobEnv, now: Date, errorText:
 export async function runReportJob(env: ReportJobEnv, now: Date): Promise<JobResult> {
   try {
     await resetRepRangesOnce(env.OAUTH_KV as unknown as KvLike);
+    await markPullupFormOnce(env.OAUTH_KV as unknown as KvLike);
   } catch {
     // tried again at the next run
   }

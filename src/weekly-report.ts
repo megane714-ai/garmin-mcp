@@ -65,6 +65,14 @@ export interface ExerciseSetting {
   confirmSessions?: number;
   /** The day the exercise went from rest-pause to straight sets ("YYYY-MM-DD"): older reps include the ones added after a pause, so they are not judged. */
   straightSince?: string;
+  /** The first day of a changed form, such as a fuller range of motion ("YYYY-MM-DD"): older reps are kept, but not compared with the new ones. */
+  formSince?: string;
+}
+
+/** The day from which the reps of an exercise can be compared with each other ("" = all of them). */
+export function comparableSince(setting: ExerciseSetting | undefined): string {
+  const [a, b] = [setting?.straightSince ?? "", setting?.formSince ?? ""];
+  return a > b ? a : b;
 }
 
 /** A weight-up needs this many sessions in a row at the same weight with every set at the top of the rep range (so a weight that was just raised is confirmed first). */
@@ -215,14 +223,15 @@ export async function saveExerciseSettings(kv: KvLike, settings: ExerciseSetting
   const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10); // Japan time
   const next: ExerciseSettings = {};
   for (const [name, setting] of Object.entries(settings)) {
-    const { straightSince: given, ...rest } = setting;
+    const { straightSince: given, formSince: givenForm, ...rest } = setting;
+    const form = givenForm ?? before[name]?.formSince;
     const since = rest.style === "restpause" ? undefined : before[name]?.style === "restpause" ? today : (given ?? before[name]?.straightSince);
-    next[name] = since ? { ...rest, straightSince: since } : rest;
+    next[name] = { ...rest, ...(since ? { straightSince: since } : {}), ...(form ? { formSince: form } : {}) };
   }
   // the settings page leaves out an exercise whose row is empty: keep the day of the change for it
   for (const [name, old] of Object.entries(before)) {
     const since = old.style === "restpause" ? today : old.straightSince;
-    if (!next[name] && since) next[name] = { straightSince: since };
+    if (!next[name] && (since || old.formSince)) next[name] = { ...(since ? { straightSince: since } : {}), ...(old.formSince ? { formSince: old.formSince } : {}) };
   }
   await kv.put(SETTINGS_KEY, JSON.stringify(next));
 }
@@ -245,6 +254,20 @@ export async function resetRepRangesOnce(kv: KvLike): Promise<number | null> {
   await kv.put(RANGES_RESET_KEY, JSON.stringify(old));
   if (Object.keys(old).length) await saveExerciseSettings(kv, next);
   return Object.keys(old).length;
+}
+
+const PULLUP_FORM_KEY = "exercise:pullup-form";
+
+/**
+ * Marks, once, that pull-ups are done over the full range from 2026-12-28 (asked for by the person): the reps up to 12/27 stopped short of straight
+ * elbows, so they are not the mark to beat. Returns true when it was marked now.
+ */
+export async function markPullupFormOnce(kv: KvLike): Promise<boolean> {
+  if ((await kv.get(PULLUP_FORM_KEY)) !== null) return false;
+  const settings = await loadExerciseSettings(kv);
+  await saveExerciseSettings(kv, { ...settings, プルアップ: { ...settings["プルアップ"], formSince: "2026-12-28" } });
+  await kv.put(PULLUP_FORM_KEY, "1");
+  return true;
 }
 
 // ---------------------------------------------------------------- Warm-up sets
@@ -552,7 +575,7 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
 
   const result: ExerciseAdvice[] = [];
   for (const [name, every] of sessions) {
-    const since = settings[name]?.straightSince;
+    const since = comparableSince(settings[name]);
     const straight = since ? every.filter((s) => s.date >= since) : every;
     const list = straight.length ? straight : every.slice(-1);
     const last = list[list.length - 1]!;
@@ -610,7 +633,10 @@ export function adviseExercises(workouts: StoredWorkout[], settings: ExerciseSet
     } else if (!straight.length) {
       action = "hold";
       target = "同じ重量で、続けてできた回数を記録";
-      reason = "ストレートに変えてからの記録がまだないため、判定を休んでいます。前の回数には、小休止のあとの回数が含まれています。";
+      reason =
+        since === setting.formSince
+          ? "フォームを変えてからの記録がまだないため、判定を休んでいます。前の回数は、可動域が違うので比べません。"
+          : "ストレートに変えてからの記録がまだないため、判定を休んでいます。前の回数には、小休止のあとの回数が含まれています。";
     } else if (setting.holdUntil && setting.holdUntil >= today && weight !== null) {
       action = "hold_weight";
       target = `${repMax}回を、フォームと可動域を整えながら`;
@@ -1325,7 +1351,7 @@ export interface RecordEntry {
 const estimateOneRepMax = (weight: number, reps: number): number => weight * (1 + reps / 30);
 
 /** Exercises where a set beats the best earlier set (estimated 1RM, or reps for bodyweight). Needs an earlier session. */
-export function detectRecords(recent: StoredWorkout[], before: StoredWorkout[]): RecordEntry[] {
+export function detectRecords(recent: StoredWorkout[], before: StoredWorkout[], settings: ExerciseSettings = {}): RecordEntry[] {
   const best = new Map<string, { score: number; label: string; bodyweight: boolean }>();
   const consider = (map: Map<string, { score: number; label: string; bodyweight: boolean }>, name: string, s: SetEntry) => {
     const reps = s.reps ?? 0;
@@ -1336,9 +1362,11 @@ export function detectRecords(recent: StoredWorkout[], before: StoredWorkout[]):
     const current = map.get(name);
     if (!current || score > current.score) map.set(name, { score, label: bodyweight ? `自重×${reps}` : `${weight}kg×${reps}`, bodyweight });
   };
-  for (const w of before) for (const e of cleanWorkout(w).workout.exercises) for (const s of e.sets) consider(best, e.exercise, s);
+  // reps from before a change of form are neither a record nor the mark to beat
+  const counts = (w: StoredWorkout, name: string): boolean => w.date >= (settings[name]?.formSince ?? "");
+  for (const w of before) for (const e of cleanWorkout(w).workout.exercises) if (counts(w, e.exercise)) for (const s of e.sets) consider(best, e.exercise, s);
   const now = new Map<string, { score: number; label: string; bodyweight: boolean }>();
-  for (const w of recent) for (const e of cleanWorkout(w).workout.exercises) for (const s of e.sets) consider(now, e.exercise, s);
+  for (const w of recent) for (const e of cleanWorkout(w).workout.exercises) if (counts(w, e.exercise)) for (const s of e.sets) consider(now, e.exercise, s);
   const records: RecordEntry[] = [];
   for (const [name, entry] of now) {
     const earlier = best.get(name);
@@ -1465,7 +1493,7 @@ export function buildFacts(input: ReportInput): ReportFacts {
     nextWeek: buildNextWeekPlan(input.periodEnd, input.planWeek ?? null, input.planRoutine ?? DEFAULT_ROUTINE, input.targets, input.placement, [...input.history, ...input.workouts]),
     missingGroups: missingGroups(groups),
     advice: adviseExercises(all, input.settings, input.periodEnd),
-    records: detectRecords(input.workouts, input.history),
+    records: detectRecords(input.workouts, input.history, input.settings),
     goals,
     recovery: input.recovery ?? null,
     body: input.body ?? null,
@@ -1545,7 +1573,7 @@ export function buildDailyFacts(input: DailyInput): DailyFacts {
       volumeKg: round(volumes.reduce((n, g) => n + g.volumeKg, 0)),
       exercises,
     },
-    records: detectRecords(input.today, input.history),
+    records: detectRecords(input.today, input.history, input.settings),
     week: {
       start: input.weekStart,
       sessionsSoFar: visitCount(input.weekSoFar),
